@@ -10,7 +10,8 @@ Pre-1.0 we reserve the right to break on minor bumps.
 - Public-relay preauth enrollment tunnels now close on anything other than
   `hello` / `mint_request`, before session or channel dispatch. Registered
   clients retain their normal session access. The existing join-client /
-  daemon framing mismatch is unchanged.
+  daemon framing mismatch is not repaired: legacy raw JSON now causes an
+  immediate tunnel close instead of the previous silent hang.
 
 ### Added
 
