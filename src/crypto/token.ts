@@ -18,7 +18,8 @@ export function createToken(
   publicKey: Uint8Array,
   secret: Uint8Array,
   session?: string,
-  clientToken?: string
+  clientToken?: string,
+  preSharedKey?: Uint8Array
 ): string {
   const keyB64 = sodium.to_base64(
     publicKey,
@@ -36,6 +37,10 @@ export function createToken(
   if (clientToken) {
     fragment += `.${clientToken}`;
   }
+  if (preSharedKey) {
+    if (preSharedKey.length !== 32) throw new Error("PSK must be 32 bytes");
+    fragment += `?psk=${sodium.to_base64(preSharedKey, sodium.base64_variants.URLSAFE_NO_PADDING)}`;
+  }
 
   return `${scheme}://${host}${sessionPath}#${fragment}`;
 }
@@ -46,6 +51,7 @@ export interface ParsedToken {
   publicKey: Uint8Array;
   secret: Uint8Array;
   clientToken: string | null;
+  preSharedKey?: Uint8Array;
 }
 
 /**
@@ -71,7 +77,8 @@ export function parseToken(tokenUrl: string): ParsedToken {
     throw new Error("Token URL missing fragment (no # with key.secret)");
   }
 
-  const parts = fragment.split(".");
+  const [credentials, fragmentParams] = fragment.split("?");
+  const parts = credentials.split(".");
   if (parts.length < 2 || parts.length > 3) {
     throw new Error(
       "Token URL fragment must contain two or three base64url values separated by ."
@@ -118,7 +125,17 @@ export function parseToken(tokenUrl: string): ParsedToken {
   const pathStr = url.pathname.replace(/^\//, "");
   const session = pathStr.length > 0 ? pathStr : null;
 
-  return { host, session, publicKey, secret, clientToken };
+  const encodedPsk = new URLSearchParams(fragmentParams).get("psk");
+  let preSharedKey: Uint8Array | undefined;
+  if (encodedPsk !== null) {
+    try {
+      preSharedKey = sodium.from_base64(encodedPsk, sodium.base64_variants.URLSAFE_NO_PADDING);
+    } catch {
+      throw new Error("Invalid base64url PSK in token");
+    }
+    if (preSharedKey.length !== 32) throw new Error("PSK in token must be 32 bytes");
+  }
+  return { host, session, publicKey, secret, clientToken, preSharedKey };
 }
 
 /**

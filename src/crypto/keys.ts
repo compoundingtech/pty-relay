@@ -6,6 +6,7 @@ export interface Config {
   publicKey: Uint8Array;      // Curve25519 DH public key (for Noise NK)
   secretKey: Uint8Array;      // Curve25519 DH secret key
   secret: Uint8Array;         // 32-byte random pairing secret
+  preSharedKey?: Uint8Array; // 32-byte Noise NKpsk2 key for self-hosted pairing
   signPublicKey: Uint8Array;  // Ed25519 signing public key (for relay auth)
   signSecretKey: Uint8Array;  // Ed25519 signing secret key
 }
@@ -14,6 +15,7 @@ interface ConfigJSON {
   publicKey: string;
   secretKey: string;
   secret: string;
+  preSharedKey?: string;
   signPublicKey: string;
   signSecretKey: string;
 }
@@ -58,6 +60,7 @@ function encodeConfig(config: Config): Uint8Array {
     publicKey: b64(config.publicKey),
     secretKey: b64(config.secretKey),
     secret: b64(config.secret),
+    preSharedKey: config.preSharedKey ? b64(config.preSharedKey) : undefined,
     signPublicKey: b64(config.signPublicKey),
     signSecretKey: b64(config.signSecretKey),
   };
@@ -72,12 +75,18 @@ function decodeConfig(bytes: Uint8Array): Config | null {
       publicKey: fromB64(json.publicKey),
       secretKey: fromB64(json.secretKey),
       secret: fromB64(json.secret),
+      preSharedKey: json.preSharedKey === undefined ? undefined : fromB64(json.preSharedKey),
       signPublicKey: fromB64(json.signPublicKey),
       signSecretKey: fromB64(json.signSecretKey),
     };
   } catch {
     return null;
   }
+}
+
+/** Persist daemon keys, including the effective self-hosted PSK. */
+export async function saveConfig(store: SecretStore, config: Config): Promise<void> {
+  await store.save("config", encodeConfig(config));
 }
 
 /**
@@ -93,6 +102,10 @@ export async function setupConfig(
   if (existingBytes) {
     const existing = decodeConfig(existingBytes);
     if (existing) {
+      if (!existing.preSharedKey) {
+        existing.preSharedKey = generateSecret();
+        await saveConfig(store, existing);
+      }
       log("account", "daemon config loaded from store");
       return { config: existing, created: false };
     }
@@ -106,11 +119,12 @@ export async function setupConfig(
     publicKey,
     secretKey,
     secret,
+    preSharedKey: generateSecret(),
     signPublicKey,
     signSecretKey,
   };
 
-  await store.save("config", encodeConfig(config));
+  await saveConfig(store, config);
   log("account", "daemon config generated and saved");
   return { config, created: true };
 }

@@ -80,6 +80,7 @@ describe("setupConfig", () => {
     expect(config.publicKey.length).toBe(32);
     expect(config.secretKey.length).toBe(32);
     expect(config.secret.length).toBe(32);
+    expect(config.preSharedKey?.length).toBe(32);
 
     // File should exist (encrypted envelope)
     expect(fs.existsSync(path.join(tmp, "config.json"))).toBe(true);
@@ -100,6 +101,29 @@ describe("setupConfig", () => {
     expect(
       Buffer.from(config2.secret).equals(Buffer.from(config1.secret))
     ).toBe(true);
+    expect(config2.preSharedKey).toEqual(config1.preSharedKey);
+  });
+
+  it("migrates a legacy config without rotating keys or the pairing secret", async () => {
+    const store = await makeStore(tmp);
+    const legacy = makeConfig();
+    const json = Object.fromEntries(
+      Object.entries(legacy).map(([key, value]) => [
+        key,
+        sodium.to_base64(value, sodium.base64_variants.ORIGINAL),
+      ])
+    );
+    await store.save("config", new TextEncoder().encode(JSON.stringify(json)));
+
+    const { config, created } = await setupConfig(store);
+    expect(created).toBe(false);
+    expect(config).toMatchObject(legacy);
+    expect(config.preSharedKey?.length).toBe(32);
+    const stored = JSON.parse(new TextDecoder().decode((await store.load("config"))!));
+    expect(stored.preSharedKey).toBe(
+      sodium.to_base64(config.preSharedKey!, sodium.base64_variants.ORIGINAL)
+    );
+    expect((await setupConfig(store)).config).toEqual(config);
   });
 
   it("written file is an encrypted envelope (no plaintext keys visible)", async () => {

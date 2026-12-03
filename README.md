@@ -10,7 +10,7 @@ another terminal. Two modes:
 
 - **Self-hosted** (`pty-relay local start`) — one process runs a
   lightweight relay + daemon on your machine. No accounts, no email.
-  Auth is the `#pk.secret` fragment in the token URL printed on startup.
+  Auth is the `#pk.secret?psk=…` fragment in the token URL printed on startup.
   Great for a laptop talking to a desktop over Tailscale or a LAN.
 
 - **Public relay** (`pty-relay server signin`) — your daemon connects
@@ -84,6 +84,15 @@ or on another machine run:
 ```bash
 pty-relay connect <token-url>
 ```
+
+Self-hosted connections require Noise NKpsk2, including the browser.
+The daemon generates a random 256-bit PSK and persists it in the encrypted
+config on first startup (existing configs are upgraded without rotating keys).
+`--psk-file` / `PTY_RELAY_PSK` can supply an operator-managed PSK instead;
+the effective key is saved so invites and status URLs carry the same key.
+The PSK stays in the URL fragment, never the HTTP query. Treat the entire
+URL as a secret. Upgrade both endpoints and replace old bookmarks/peer URLs
+with `pty-relay local status --show-token`; old NK-only clients are refused.
 
 For maximum security, drop the convenience flags:
 
@@ -292,9 +301,9 @@ ssh://web1.example.com
 ssh://alex@web2.example.com:2222       prod-web-2
 ssh://db1.example.com                  primary-db
 
-# https://#pk.secret URLs work too (token-URL form from `pty-relay
-# local start`'s output) — same line grammar, label defaults to host.
-https://relay.example.com#PUBLICKEY.SECRET            home-relay
+# Token URLs work too (copy the entire fragment, including ?psk=…,
+# from `pty-relay local start`; these values are placeholders).
+https://relay.example.com#PUBLICKEY.SECRET?psk=PSK    home-relay
 ```
 
 URL kinds:
@@ -303,7 +312,7 @@ URL kinds:
   auth + transport. No relay daemon required. Subcommands shell out
   to `ssh <host> pty <op>` directly. Needs `pty` on the remote's
   PATH and ssh key-based auth (`BatchMode=yes` is forced).
-- `http(s)://host[:port][/session]#pk.secret[.token]` — the
+- `http(s)://host[:port][/session]#pk.secret[.token]?psk=<base64url>` — the
   self-hosted relay token URL. Same form `pty-relay local start`
   prints, which is paste-friendly into the file.
 
@@ -394,8 +403,9 @@ has to re-approve, every public-relay device has to re-enroll.
 
 - Session traffic is end-to-end encrypted between client and daemon.
   The relay (self-hosted or public) only sees opaque frames.
-- Noise NK handshake with fresh per-session ephemeral keys (forward
-  secrecy).
+- Self-hosted sessions require Noise NKpsk2 with a random 256-bit PSK
+  mixed after `ee`, plus fresh per-session ephemeral keys. A secret PSK
+  protects recorded session traffic even if X25519 later becomes breakable.
 - Public-relay client-pair connections add Noise KK, so both ends
   authenticate each other's static keys too.
 - All HTTP + WS auth on the public relay is v2-canonical Ed25519
@@ -415,6 +425,18 @@ has to re-approve, every public-relay device has to re-enroll.
 - Physical access to an unlocked machine.
 - A compromised email inbox (someone with inbox access plus your TOTP
   can enroll devices; email + TOTP are the two factors).
+- Public-relay **KK** sessions remain classical-only: they carry terminal
+  I/O, commands, session metadata, and events, and remain exposed to
+  harvest-now-decrypt-later attacks against X25519.
+- Public-relay enrollment **NK** also remains classical-only. The normal
+  `client join` exchanges a short-lived mint request (client public key,
+  label, role, nonce, expiry) and minter-signed response, then closes.
+  The current daemon does not restrict an enrollment tunnel to those
+  messages: an authorized preauth peer can also request session operations
+  and terminal I/O, subject to existing daemon flags. This is not
+  handshake-only protection. Hybrid Noise is deferred for both public paths.
+- PSK compromise exposes recorded self-hosted sessions if X25519 is also
+  broken; this is not a post-quantum identity/signature migration.
 
 ### Public-relay specifics
 
@@ -519,7 +541,7 @@ run. Only rebuild after editing `browser/src/`.
   peek / send / tag / events_subscribe / spawn` for both self-hosted
   and public-mode daemons.
 - **Noise** has one token-driven engine (`src/crypto/noise.ts`)
-  supporting NK and KK. Pattern selection is driven by the relay's
+  supporting NK, KK, and NKpsk2 (shared with the browser). Pattern selection uses
   `paired` frame metadata.
 - **Public-relay wire contract** is v2 canonical signed payloads (see
   `src/crypto/signing.ts`). Any change to the signed bytes must match

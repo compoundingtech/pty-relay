@@ -45,7 +45,7 @@ export function getTokenUrl(
   config: Config,
   session?: string
 ): string {
-  return createToken(relay, config.publicKey, config.secret, session);
+  return createToken(relay, config.publicKey, config.secret, session, undefined, config.preSharedKey);
 }
 
 /** Save a custom daemon label under the "auth" secret name. */

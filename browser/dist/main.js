@@ -2,7 +2,456 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
+import sodium2 from "libsodium-wrappers-sumo";
+
+// src/crypto/noise.ts
 import sodium from "libsodium-wrappers-sumo";
+var DH_LEN = 32;
+var KEY_LEN = 32;
+var NONCE_LEN = 12;
+var HASH_LEN = 64;
+var MAX_NONCE = 0xFFFFFFFFFFFFFFFFn;
+function nonceFromCounter(n) {
+  const nonce = new Uint8Array(NONCE_LEN);
+  const view = new DataView(nonce.buffer);
+  view.setUint32(4, Number(n & 0xffffffffn), true);
+  view.setUint32(8, Number(n >> 32n & 0xffffffffn), true);
+  return nonce;
+}
+var CipherState = class {
+  k;
+  n;
+  constructor(k = null) {
+    this.k = k;
+    this.n = 0n;
+  }
+  hasKey() {
+    return this.k !== null;
+  }
+  encryptWithAd(ad, plaintext) {
+    if (!this.k) throw new Error("CipherState has no key");
+    if (this.n >= MAX_NONCE) throw new Error("Nonce exhausted");
+    const nonce = nonceFromCounter(this.n);
+    this.n++;
+    return sodium.crypto_aead_chacha20poly1305_ietf_encrypt(
+      plaintext,
+      ad,
+      null,
+      nonce,
+      this.k
+    );
+  }
+  decryptWithAd(ad, ciphertext) {
+    if (!this.k) throw new Error("CipherState has no key");
+    if (this.n >= MAX_NONCE) throw new Error("Nonce exhausted");
+    const nonce = nonceFromCounter(this.n);
+    this.n++;
+    return sodium.crypto_aead_chacha20poly1305_ietf_decrypt(
+      null,
+      ciphertext,
+      ad,
+      nonce,
+      this.k
+    );
+  }
+};
+function hmacBlake2b(key, data) {
+  const blockSize = 128;
+  const keyBlock = new Uint8Array(blockSize);
+  if (key.length > blockSize) {
+    keyBlock.set(sodium.crypto_generichash(HASH_LEN, key, null));
+  } else {
+    keyBlock.set(key);
+  }
+  const ipad = new Uint8Array(blockSize);
+  const opad = new Uint8Array(blockSize);
+  for (let i = 0; i < blockSize; i++) {
+    ipad[i] = keyBlock[i] ^ 54;
+    opad[i] = keyBlock[i] ^ 92;
+  }
+  const inner = new Uint8Array(blockSize + data.length);
+  inner.set(ipad);
+  inner.set(data, blockSize);
+  const innerHash = sodium.crypto_generichash(HASH_LEN, inner, null);
+  const outer = new Uint8Array(blockSize + HASH_LEN);
+  outer.set(opad);
+  outer.set(innerHash, blockSize);
+  return sodium.crypto_generichash(HASH_LEN, outer, null);
+}
+function hkdf2(chainingKey, inputKeyMaterial) {
+  const tempKey = hmacBlake2b(chainingKey, inputKeyMaterial);
+  const output1 = hmacBlake2b(tempKey, new Uint8Array([1]));
+  const input2 = new Uint8Array(output1.length + 1);
+  input2.set(output1);
+  input2[output1.length] = 2;
+  const output2 = hmacBlake2b(tempKey, input2);
+  sodium.memzero(tempKey);
+  return [output1, output2];
+}
+function hkdf3(chainingKey, inputKeyMaterial) {
+  const tempKey = hmacBlake2b(chainingKey, inputKeyMaterial);
+  const output1 = hmacBlake2b(tempKey, new Uint8Array([1]));
+  const input2 = new Uint8Array(output1.length + 1);
+  input2.set(output1);
+  input2[output1.length] = 2;
+  const output2 = hmacBlake2b(tempKey, input2);
+  const input3 = new Uint8Array(output2.length + 1);
+  input3.set(output2);
+  input3[output2.length] = 3;
+  const output3 = hmacBlake2b(tempKey, input3);
+  sodium.memzero(tempKey);
+  return [output1, output2, output3];
+}
+var SymmetricState = class {
+  ck;
+  h;
+  cipher;
+  constructor(protocolName) {
+    const protocolBytes = new TextEncoder().encode(protocolName);
+    if (protocolBytes.length <= HASH_LEN) {
+      this.h = new Uint8Array(HASH_LEN);
+      this.h.set(protocolBytes);
+    } else {
+      this.h = sodium.crypto_generichash(HASH_LEN, protocolBytes, null);
+    }
+    this.ck = new Uint8Array(this.h);
+    this.cipher = new CipherState();
+  }
+  mixHash(data) {
+    const combined = new Uint8Array(this.h.length + data.length);
+    combined.set(this.h);
+    combined.set(data, this.h.length);
+    this.h = sodium.crypto_generichash(HASH_LEN, combined, null);
+  }
+  mixKey(inputKeyMaterial) {
+    const oldCk = this.ck;
+    const [newCk, tempK] = hkdf2(this.ck, inputKeyMaterial);
+    this.ck = newCk;
+    this.cipher = new CipherState(tempK.slice(0, KEY_LEN));
+    sodium.memzero(oldCk);
+    sodium.memzero(tempK);
+    sodium.memzero(inputKeyMaterial);
+  }
+  /** MixKeyAndHash per Noise § 5.2.2. Used by the `psk` token: HKDF
+   *  the chaining key + PSK into three outputs, replace ck with the
+   *  first, mixHash the second, install the third as the new cipher
+   *  key. The PSK is zeroized after use. */
+  mixKeyAndHash(inputKeyMaterial) {
+    const oldCk = this.ck;
+    const [newCk, tempH, tempK] = hkdf3(this.ck, inputKeyMaterial);
+    this.ck = newCk;
+    this.mixHash(tempH);
+    this.cipher = new CipherState(tempK.slice(0, KEY_LEN));
+    sodium.memzero(oldCk);
+    sodium.memzero(tempH);
+    sodium.memzero(tempK);
+    sodium.memzero(inputKeyMaterial);
+  }
+  encryptAndHash(plaintext) {
+    if (!this.cipher.hasKey()) {
+      this.mixHash(plaintext);
+      return plaintext;
+    }
+    const ciphertext = this.cipher.encryptWithAd(this.h, plaintext);
+    this.mixHash(ciphertext);
+    return ciphertext;
+  }
+  decryptAndHash(ciphertext) {
+    if (!this.cipher.hasKey()) {
+      this.mixHash(ciphertext);
+      return ciphertext;
+    }
+    const plaintext = this.cipher.decryptWithAd(this.h, ciphertext);
+    this.mixHash(ciphertext);
+    return plaintext;
+  }
+  split() {
+    const [k1, k2] = hkdf2(this.ck, new Uint8Array(0));
+    const out = [
+      new CipherState(k1.slice(0, KEY_LEN)),
+      new CipherState(k2.slice(0, KEY_LEN))
+    ];
+    sodium.memzero(this.ck);
+    sodium.memzero(this.h);
+    sodium.memzero(k1);
+    sodium.memzero(k2);
+    return out;
+  }
+};
+var NKpsk2 = {
+  name: "Noise_NKpsk2_25519_ChaChaPoly_BLAKE2b",
+  preMessages: { initiator: [], responder: ["s"] },
+  messages: [
+    ["e", "es"],
+    // -> e, es
+    ["e", "ee", "psk"]
+    // <- e, ee, psk
+  ]
+};
+var PSK_LEN = 32;
+var Handshake = class {
+  pattern;
+  initiator;
+  s;
+  rs;
+  /** Defensive copy of the PSK if the pattern uses a `psk` token.
+   *  Zeroized after the token is consumed during writeMessage /
+   *  readMessage. `null` when the pattern has no `psk` token. */
+  psk = null;
+  ss;
+  e = null;
+  re = null;
+  nextMessageIndex = 0;
+  constructor(opts) {
+    this.pattern = opts.pattern;
+    this.initiator = opts.initiator;
+    this.s = opts.staticKeys;
+    this.rs = opts.remoteStaticPublicKey ? new Uint8Array(opts.remoteStaticPublicKey) : void 0;
+    const patternUsesPsk = this.pattern.messages.some(
+      (tokens) => tokens.includes("psk")
+    );
+    if (patternUsesPsk) {
+      if (!opts.preSharedKey) {
+        throw new Error(
+          `${this.pattern.name}: pattern includes "psk" token \u2014 pass preSharedKey`
+        );
+      }
+      if (opts.preSharedKey.length !== PSK_LEN) {
+        throw new Error(
+          `${this.pattern.name}: preSharedKey must be exactly ${PSK_LEN} bytes (got ${opts.preSharedKey.length})`
+        );
+      }
+      this.psk = new Uint8Array(opts.preSharedKey);
+    } else if (opts.preSharedKey) {
+      throw new Error(
+        `${this.pattern.name}: pattern has no "psk" token \u2014 do NOT pass preSharedKey`
+      );
+    }
+    if (this.pattern.preMessages.initiator.includes("s")) {
+      if (this.initiator && !this.s) {
+        throw new Error(
+          `${this.pattern.name}: initiator pre-message includes "s" \u2014 pass staticKeys`
+        );
+      }
+      if (!this.initiator && !this.rs) {
+        throw new Error(
+          `${this.pattern.name}: initiator pre-message includes "s" \u2014 pass remoteStaticPublicKey on responder`
+        );
+      }
+    }
+    if (this.pattern.preMessages.responder.includes("s")) {
+      if (!this.initiator && !this.s) {
+        throw new Error(
+          `${this.pattern.name}: responder pre-message includes "s" \u2014 pass staticKeys`
+        );
+      }
+      if (this.initiator && !this.rs) {
+        throw new Error(
+          `${this.pattern.name}: responder pre-message includes "s" \u2014 pass remoteStaticPublicKey on initiator`
+        );
+      }
+    }
+    this.ss = new SymmetricState(this.pattern.name);
+    for (const token2 of this.pattern.preMessages.initiator) {
+      if (token2 === "s") this.ss.mixHash(this.initiator ? this.s.publicKey : this.rs);
+      else throw new Error(`pre-message token "${token2}" not supported`);
+    }
+    for (const token2 of this.pattern.preMessages.responder) {
+      if (token2 === "s") this.ss.mixHash(this.initiator ? this.rs : this.s.publicKey);
+      else throw new Error(`pre-message token "${token2}" not supported`);
+    }
+  }
+  /** Is it this party's turn to write the next message? */
+  isMyTurn() {
+    if (this.nextMessageIndex >= this.pattern.messages.length) return false;
+    const senderIsInitiator = this.nextMessageIndex % 2 === 0;
+    return senderIsInitiator === this.initiator;
+  }
+  /** Have we exchanged every pattern message? If so, call split(). */
+  isComplete() {
+    return this.nextMessageIndex >= this.pattern.messages.length;
+  }
+  /** Build the next outbound message. Throws if it's not our turn. */
+  writeMessage(payload = new Uint8Array(0)) {
+    if (this.isComplete()) throw new Error("handshake already complete");
+    if (!this.isMyTurn()) {
+      throw new Error("not our turn to write \u2014 call readMessage first");
+    }
+    const tokens = this.pattern.messages[this.nextMessageIndex];
+    const parts = [];
+    for (const token2 of tokens) {
+      if (token2 === "e") {
+        const kp = sodium.crypto_box_keypair();
+        this.e = { publicKey: kp.publicKey, privateKey: kp.privateKey };
+        this.ss.mixHash(this.e.publicKey);
+        parts.push(new Uint8Array(this.e.publicKey));
+      } else if (token2 === "psk") {
+        this.mixPsk();
+      } else {
+        this.mixDh(token2);
+      }
+    }
+    const encryptedPayload = this.ss.encryptAndHash(payload);
+    parts.push(encryptedPayload);
+    this.nextMessageIndex++;
+    return concatBytes(parts);
+  }
+  /** Consume the next inbound message. Throws if it's our turn instead. */
+  readMessage(message) {
+    if (this.isComplete()) throw new Error("handshake already complete");
+    if (this.isMyTurn()) {
+      throw new Error("not our turn to read \u2014 call writeMessage first");
+    }
+    const tokens = this.pattern.messages[this.nextMessageIndex];
+    let offset = 0;
+    for (const token2 of tokens) {
+      if (token2 === "e") {
+        if (offset + DH_LEN > message.length) {
+          throw new Error(`truncated message: expected ephemeral pubkey`);
+        }
+        this.re = new Uint8Array(message.subarray(offset, offset + DH_LEN));
+        offset += DH_LEN;
+        this.ss.mixHash(this.re);
+      } else if (token2 === "psk") {
+        this.mixPsk();
+      } else {
+        this.mixDh(token2);
+      }
+    }
+    const payloadBytes = message.subarray(offset);
+    const payload = this.ss.decryptAndHash(new Uint8Array(payloadBytes));
+    this.nextMessageIndex++;
+    return payload;
+  }
+  /** After `isComplete()` returns true, derive the transport ciphers.
+   *  The two CipherStates are assigned to send/recv based on this
+   *  party's role: initiator-send == responder-recv == split()[0]. */
+  split() {
+    if (!this.isComplete()) {
+      throw new Error("handshake not complete \u2014 more messages remain");
+    }
+    if (this.e) {
+      sodium.memzero(this.e.privateKey);
+      this.e = null;
+    }
+    this.re = null;
+    if (this.psk) {
+      sodium.memzero(this.psk);
+      this.psk = null;
+    }
+    const [c1, c2] = this.ss.split();
+    return this.initiator ? { send: c1, recv: c2 } : { send: c2, recv: c1 };
+  }
+  /** Process the `psk` token: MixKeyAndHash(psk), then zeroize our
+   *  defensive copy. Each psk token in a pattern consumes the PSK
+   *  exactly once — the engine refuses to process a second psk token
+   *  in the same handshake (the patterns we ship never repeat one). */
+  mixPsk() {
+    if (!this.psk) {
+      throw new Error('"psk" token but no PSK is loaded (already consumed?)');
+    }
+    const psk = this.psk;
+    this.psk = null;
+    this.ss.mixKeyAndHash(psk);
+  }
+  /** Process one DH token. Throws if the required key isn't available. */
+  mixDh(token2) {
+    let localPriv;
+    let remotePub;
+    switch (token2) {
+      case "ee":
+        if (!this.e) throw new Error('"ee" before generating ephemeral');
+        if (!this.re) throw new Error('"ee" before receiving remote ephemeral');
+        localPriv = this.e.privateKey;
+        remotePub = this.re;
+        break;
+      case "es":
+        if (this.initiator) {
+          if (!this.e) throw new Error('"es" (initiator) before generating ephemeral');
+          if (!this.rs) throw new Error('"es" (initiator) without remote static');
+          localPriv = this.e.privateKey;
+          remotePub = this.rs;
+        } else {
+          if (!this.s) throw new Error('"es" (responder) without static keypair');
+          if (!this.re) throw new Error('"es" (responder) before receiving remote ephemeral');
+          localPriv = this.s.privateKey;
+          remotePub = this.re;
+        }
+        break;
+      case "se":
+        if (this.initiator) {
+          if (!this.s) throw new Error('"se" (initiator) without static keypair');
+          if (!this.re) throw new Error('"se" (initiator) before receiving remote ephemeral');
+          localPriv = this.s.privateKey;
+          remotePub = this.re;
+        } else {
+          if (!this.e) throw new Error('"se" (responder) before generating ephemeral');
+          if (!this.rs) throw new Error('"se" (responder) without remote static');
+          localPriv = this.e.privateKey;
+          remotePub = this.rs;
+        }
+        break;
+      case "ss":
+        if (!this.s) throw new Error('"ss" without static keypair');
+        if (!this.rs) throw new Error('"ss" without remote static');
+        localPriv = this.s.privateKey;
+        remotePub = this.rs;
+        break;
+    }
+    const dh = sodium.crypto_scalarmult(localPriv, remotePub);
+    this.ss.mixKey(dh);
+  }
+};
+function concatBytes(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+// browser/src/token.ts
+var TOKEN_UPGRADE_MESSAGE = "Missing or invalid pre-shared key. Upgrade the daemon and get a new token URL (with #key.secret?psk=\u2026).";
+var base64urlDecode = (input) => {
+  let s = input.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  const bin = atob(s);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+};
+var parseTokenFragment = (fragment) => {
+  const queryStart = fragment.indexOf("?");
+  const credentials = queryStart === -1 ? fragment : fragment.slice(0, queryStart);
+  const params = new URLSearchParams(queryStart === -1 ? "" : fragment.slice(queryStart + 1));
+  const pskValues = params.getAll("psk");
+  if (pskValues.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(pskValues[0])) {
+    throw new Error(TOKEN_UPGRADE_MESSAGE);
+  }
+  const preSharedKey = base64urlDecode(pskValues[0]);
+  if (preSharedKey.length !== 32) throw new Error(TOKEN_UPGRADE_MESSAGE);
+  const parts = credentials.split(".");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const [keyB64, secretB64] = parts;
+  try {
+    const publicKey = base64urlDecode(keyB64);
+    const secret = base64urlDecode(secretB64);
+    if (publicKey.length !== 32 || secret.length !== 32) return null;
+    return {
+      publicKey,
+      publicKeyB64: keyB64,
+      secret,
+      preSharedKey,
+      clientToken: parts.length === 3 ? parts[2] : null
+    };
+  } catch {
+    return null;
+  }
+};
 
 // src/relay/channel-framing.ts
 var MIN_FRAME_BYTES = 5;
@@ -59,7 +508,7 @@ function decodeFrame(bytes) {
   return { ok: true, frame: { channelId, type, payload } };
 }
 
-// ../pty/src/tui/fuzzy.ts
+// ../../../../../pty-original-experiment/refs/heads/schickling-assistant/2026-12-02-pqc-relay-build-support/src/tui/fuzzy.ts
 function fuzzyMatch(query, target) {
   if (query.length === 0) return { match: true, score: 1 };
   const q = query.toLowerCase();
@@ -1173,188 +1622,33 @@ var MSG_DETACH = 2;
 var MSG_RESIZE = 3;
 var MSG_EXIT = 4;
 var MSG_SCREEN = 5;
-var DH_LEN = 32;
-var KEY_LEN = 32;
-var NONCE_LEN = 12;
-var HASH_LEN = 64;
-var MAX_NONCE = 0xFFFFFFFFFFFFFFFFn;
-var PROTOCOL_NAME = "Noise_NK_25519_ChaChaPoly_BLAKE2b";
-function base64urlDecode(input) {
-  let s = input.replace(/-/g, "+").replace(/_/g, "/");
-  while (s.length % 4) s += "=";
-  const bin = atob(s);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}
 async function sha256hex(data) {
   const hash = await crypto.subtle.digest("SHA-256", new Uint8Array(data));
   return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-function nonceFromCounter(n) {
-  const buf = new Uint8Array(NONCE_LEN);
-  const view = new DataView(buf.buffer);
-  view.setUint32(4, Number(n & 0xFFFFFFFFn), true);
-  view.setUint32(8, Number(n >> 32n & 0xFFFFFFFFn), true);
-  return buf;
-}
-var CipherState = class {
-  k;
-  n;
-  constructor(k) {
-    this.k = k || null;
-    this.n = 0n;
-  }
-  hasKey() {
-    return this.k !== null;
-  }
-  encryptWithAd(ad, plaintext) {
-    if (!this.k) throw new Error("No key");
-    if (this.n >= MAX_NONCE) throw new Error("Nonce exhausted");
-    const nonce = nonceFromCounter(this.n);
-    this.n++;
-    return sodium.crypto_aead_chacha20poly1305_ietf_encrypt(plaintext, ad, null, nonce, this.k);
-  }
-  decryptWithAd(ad, ciphertext) {
-    if (!this.k) throw new Error("No key");
-    if (this.n >= MAX_NONCE) throw new Error("Nonce exhausted");
-    const nonce = nonceFromCounter(this.n);
-    this.n++;
-    return sodium.crypto_aead_chacha20poly1305_ietf_decrypt(null, ciphertext, ad, nonce, this.k);
-  }
-};
-function hmacBlake2b(key, data) {
-  const blockSize = 128;
-  const keyBlock = new Uint8Array(blockSize);
-  if (key.length > blockSize) keyBlock.set(sodium.crypto_generichash(HASH_LEN, key, null));
-  else keyBlock.set(key);
-  const ipad = new Uint8Array(blockSize);
-  const opad = new Uint8Array(blockSize);
-  for (let i = 0; i < blockSize; i++) {
-    ipad[i] = keyBlock[i] ^ 54;
-    opad[i] = keyBlock[i] ^ 92;
-  }
-  const inner = new Uint8Array(blockSize + data.length);
-  inner.set(ipad);
-  inner.set(data, blockSize);
-  const innerHash = sodium.crypto_generichash(HASH_LEN, inner, null);
-  const outer = new Uint8Array(blockSize + HASH_LEN);
-  outer.set(opad);
-  outer.set(innerHash, blockSize);
-  return sodium.crypto_generichash(HASH_LEN, outer, null);
-}
-function hkdf(ck, ikm) {
-  const tempKey = hmacBlake2b(ck, ikm);
-  const out1 = hmacBlake2b(tempKey, new Uint8Array([1]));
-  const in2 = new Uint8Array(out1.length + 1);
-  in2.set(out1);
-  in2[out1.length] = 2;
-  const out2 = hmacBlake2b(tempKey, in2);
-  sodium.memzero(tempKey);
-  return [out1, out2];
-}
-var SymmetricState = class {
-  h;
-  ck;
-  cipher;
-  constructor() {
-    const proto = new TextEncoder().encode(PROTOCOL_NAME);
-    this.h = new Uint8Array(HASH_LEN);
-    this.h.set(proto);
-    this.ck = new Uint8Array(this.h);
-    this.cipher = new CipherState();
-  }
-  mixHash(data) {
-    const c = new Uint8Array(this.h.length + data.length);
-    c.set(this.h);
-    c.set(data, this.h.length);
-    this.h = sodium.crypto_generichash(HASH_LEN, c, null);
-  }
-  mixKey(ikm) {
-    const oldCk = this.ck;
-    const [newCk, tempK] = hkdf(this.ck, ikm);
-    this.ck = newCk;
-    this.cipher = new CipherState(tempK.slice(0, KEY_LEN));
-    sodium.memzero(oldCk);
-    sodium.memzero(tempK);
-    sodium.memzero(ikm);
-  }
-  // encryptAndHash / decryptAndHash wrap the current CipherState so the
-  // empty-payload AEAD tag at the end of each handshake message is
-  // transmitted and verified. Required for wire compatibility with the
-  // spec-compliant TS engine in src/crypto/noise.ts.
-  encryptAndHash(plaintext) {
-    if (!this.cipher.hasKey()) {
-      this.mixHash(plaintext);
-      return plaintext;
+function initiatorHandshake(responderPubKey, preSharedKey) {
+  const handshake = new Handshake({
+    pattern: NKpsk2,
+    initiator: true,
+    remoteStaticPublicKey: responderPubKey,
+    preSharedKey
+  });
+  const hello = handshake.writeMessage();
+  return {
+    hello,
+    readWelcome(welcomeMsg) {
+      if (welcomeMsg.length !== 48) {
+        throw new Error(`Bad WELCOME size: expected 48, got ${welcomeMsg.length}`);
+      }
+      handshake.readMessage(welcomeMsg);
+      const { send, recv } = handshake.split();
+      const empty = new Uint8Array(0);
+      return {
+        encrypt: (p) => send.encryptWithAd(empty, p),
+        decrypt: (c) => recv.decryptWithAd(empty, c)
+      };
     }
-    const ciphertext = this.cipher.encryptWithAd(this.h, plaintext);
-    this.mixHash(ciphertext);
-    return ciphertext;
-  }
-  decryptAndHash(ciphertext) {
-    if (!this.cipher.hasKey()) {
-      this.mixHash(ciphertext);
-      return ciphertext;
-    }
-    const plaintext = this.cipher.decryptWithAd(this.h, ciphertext);
-    this.mixHash(ciphertext);
-    return plaintext;
-  }
-  split() {
-    const [k1, k2] = hkdf(this.ck, new Uint8Array(0));
-    const result = [
-      new CipherState(k1.slice(0, KEY_LEN)),
-      new CipherState(k2.slice(0, KEY_LEN))
-    ];
-    sodium.memzero(this.ck);
-    sodium.memzero(this.h);
-    sodium.memzero(k1);
-    sodium.memzero(k2);
-    return result;
-  }
-};
-var AEAD_TAG_LEN = 16;
-function initiatorHandshake(responderPubKey) {
-  const ss = new SymmetricState();
-  ss.mixHash(responderPubKey);
-  const { publicKey: ePub, privateKey: ePriv } = sodium.crypto_box_keypair();
-  ss.mixHash(ePub);
-  const dh1 = sodium.crypto_scalarmult(ePriv, responderPubKey);
-  ss.mixKey(dh1);
-  const helloTag = ss.encryptAndHash(new Uint8Array(0));
-  const hello = concatBytes([ePub, helloTag]);
-  function readWelcome(welcomeMsg) {
-    if (welcomeMsg.length !== DH_LEN + AEAD_TAG_LEN) {
-      throw new Error(
-        `Bad WELCOME size: expected ${DH_LEN + AEAD_TAG_LEN}, got ${welcomeMsg.length}`
-      );
-    }
-    const re = welcomeMsg.subarray(0, DH_LEN);
-    const tag = welcomeMsg.subarray(DH_LEN);
-    ss.mixHash(re);
-    const dh2 = sodium.crypto_scalarmult(ePriv, re);
-    ss.mixKey(dh2);
-    ss.decryptAndHash(new Uint8Array(tag));
-    sodium.memzero(ePriv);
-    const [c1, c2] = ss.split();
-    return {
-      encrypt: (p) => c1.encryptWithAd(new Uint8Array(0), p),
-      decrypt: (c) => c2.decryptWithAd(new Uint8Array(0), c)
-    };
-  }
-  return { hello, readWelcome };
-}
-function concatBytes(chunks) {
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
-  return out;
+  };
 }
 function makePacket(type, payload) {
   const p = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
@@ -1438,32 +1732,21 @@ function deleteStoredClientToken(host, publicKeyB64) {
   }
 }
 function parseToken() {
-  if (window.PTY_RELAY_TOKEN) return window.PTY_RELAY_TOKEN;
-  const fragment = window.location.hash.slice(1);
-  if (!fragment || !fragment.includes(".")) return null;
-  const parts = fragment.split(".");
-  if (parts.length < 2 || parts.length > 3) return null;
-  const [keyB64, secretB64] = parts;
-  let clientToken = parts.length === 3 ? parts[2] : null;
-  if (!clientToken) {
-    clientToken = loadStoredClientToken(window.location.host, keyB64);
+  if (window.PTY_RELAY_TOKEN) {
+    if (!(window.PTY_RELAY_TOKEN.preSharedKey instanceof Uint8Array) || window.PTY_RELAY_TOKEN.preSharedKey.length !== 32) {
+      throw new Error(TOKEN_UPGRADE_MESSAGE);
+    }
+    return window.PTY_RELAY_TOKEN;
   }
-  try {
-    const publicKey = base64urlDecode(keyB64);
-    const secret = base64urlDecode(secretB64);
-    if (publicKey.length !== 32 || secret.length !== 32) return null;
-    const pathSession = window.location.pathname.slice(1);
-    return {
-      host: window.location.host,
-      session: pathSession || null,
-      publicKey,
-      publicKeyB64: keyB64,
-      secret,
-      clientToken
-    };
-  } catch {
-    return null;
-  }
+  const credentials = parseTokenFragment(window.location.hash.slice(1));
+  if (!credentials) return null;
+  return {
+    ...credentials,
+    host: window.location.host,
+    session: window.location.pathname.slice(1) || null,
+    // Prefer the invite's token, then the bookmarked browser's approval.
+    clientToken: credentials.clientToken || loadStoredClientToken(window.location.host, credentials.publicKeyB64)
+  };
 }
 var statusOverlay = document.getElementById("status-overlay");
 var sessionListEl = document.getElementById("session-list");
@@ -2506,11 +2789,11 @@ function connectToRelay() {
   sessionAttached = false;
   packetParser = new PacketParser();
   showStatus("Connecting...");
-  const handshake = initiatorHandshake(token.publicKey);
+  const handshake = initiatorHandshake(token.publicKey, token.preSharedKey);
   let handshakeComplete = false;
   sha256hex(token.secret).then((secretHash) => {
     const scheme = location.protocol === "https:" ? "wss" : "ws";
-    let wsUrl = `${scheme}://${token.host}/ws?role=client&secret_hash=${secretHash}`;
+    let wsUrl = `${scheme}://${token.host}/ws?role=client&secret_hash=${secretHash}&psk_required=1`;
     if (token.clientToken) {
       wsUrl += `&client_token=${encodeURIComponent(token.clientToken)}`;
     }
@@ -2629,11 +2912,11 @@ window.addEventListener("unhandledrejection", (e) => {
 });
 async function main() {
   showStatus("Initializing crypto\u2026");
-  await sodium.ready;
+  await sodium2.ready;
   showStatus("Parsing token\u2026");
   token = parseToken();
   if (!token) {
-    showStatus("Invalid token URL. Expected: https://host/session#key.secret");
+    showStatus("Invalid token URL. Get a new token URL: https://host/session#key.secret?psk=\u2026");
     return;
   }
   showStatus(`Connecting to ${token.host}\u2026`);

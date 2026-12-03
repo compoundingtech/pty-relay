@@ -1,5 +1,6 @@
 import * as os from "node:os";
-import { ready, parseToken, computeSecretHash, getWebSocketUrl, NK } from "../crypto/index.ts";
+import { ready, parseToken, computeSecretHash, getWebSocketUrl, NKpsk2 } from "../crypto/index.ts";
+import { loadTokenPsk } from "../relay/psk.ts";
 import { ClientRelayConnection } from "../terminal/client-connection.ts";
 import { ChannelConnection } from "../relay/channel-connection.ts";
 import { openSecretStore } from "../storage/bootstrap.ts";
@@ -86,8 +87,9 @@ export async function execCommand(
   }
 
   const parsed = parseToken(tokenUrl);
+  const preSharedKey = await loadTokenPsk(parsed);
   const secretHash = computeSecretHash(parsed.secret);
-  const wsUrl = getWebSocketUrl(parsed.host, "client", secretHash, undefined, parsed.clientToken ?? undefined);
+  const wsUrl = getWebSocketUrl(parsed.host, "client", secretHash, undefined, parsed.clientToken ?? undefined) + "&psk_required=1";
 
   let exitCode: number | null = null;
   let signal: string | null = null;
@@ -101,7 +103,8 @@ export async function execCommand(
     let opened = false;
 
     const connection = new ClientRelayConnection(wsUrl, {
-      pattern: NK,
+      pattern: NKpsk2,
+      preSharedKey,
       daemonPublicKey: parsed.publicKey,
     }, {
       onReady: () => {

@@ -15,9 +15,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 /**
- * Phase-5 PSK e2e: prove the three matrix cells of
- * `Noise_NKpsk2` auth — match, server-only, client-only — produce
- * the expected outcomes end-to-end (not just at the framing layer).
+ * Self-hosted NKpsk2: explicit overrides, URL-carried PSKs, legacy URL
+ * rejection, and mismatched keys exercise the real daemon and client.
  *
  * Each case spawns a real self-hosted relay + a real connect client,
  * with --psk-file pointing at temp files. The `psk-gen` subcommand is
@@ -126,7 +125,7 @@ describe("PSK auth — server-required, client-supplied (Noise_NKpsk2)", () => {
     await client.waitForText("psk-handshake-ok", 5000);
   }, 60000);
 
-  it("server has PSK, client doesn't → server REJECTS non-PSK pairing", async () => {
+  it("URL carries the server PSK; legacy URLs require an upgrade", async () => {
     const port = getPort();
     const psk = generatePskViaCli();
     const pskFile = writePskFile("psk", psk);
@@ -163,9 +162,19 @@ describe("PSK auth — server-required, client-supplied (Noise_NKpsk2)", () => {
     const baseToken = extractTokenUrl(server.screenshot());
     const token = tokenWithSession(baseToken, ptySession.name);
 
-    // Connect WITHOUT --psk-file. The client picks plain NK; the
-    // server should refuse via `daemon has PSK configured` because
-    // it has a PSK loaded.
+    const legacyToken = token.replace(/\?psk=[^&]+/, "");
+    const legacyClient = track(
+      ctx,
+      Session.spawn(
+        "node",
+        [CLI_ENTRY, "connect", legacyToken],
+        { rows: 24, cols: 200, env: { PTY_SESSION_DIR: ctx.stateDir, PTY_RELAY_PSK: "" } },
+      ),
+    );
+    await legacyClient.waitForText("Self-hosted connections require Noise_NKpsk2", 15000);
+    await legacyClient.waitForText("fresh token URL", 15000);
+
+    // No CLI PSK is needed: the fragment carries the effective server key.
     const client = track(
       ctx,
       Session.spawn(
@@ -175,14 +184,12 @@ describe("PSK auth — server-required, client-supplied (Noise_NKpsk2)", () => {
       ),
     );
 
-    // The structured audit log line on the responder + the warn() to
-    // the daemon's stdout are what we assert on — the client sees a
-    // generic disconnect, but the daemon's screen shows the reason.
-    await server.waitForText("REJECTED", 15000);
-    await server.waitForText("daemon has PSK configured", 15000);
+    await client.waitForText("$", 15000);
+    client.sendKeys("echo url-psk-handshake-ok\n");
+    await client.waitForText("url-psk-handshake-ok", 5000);
   }, 60000);
 
-  it("client has PSK, server doesn't → server REJECTS NKpsk2 request", async () => {
+  it("generated server PSK rejects a mismatched client override", async () => {
     const port = getPort();
     const psk = generatePskViaCli();
     const pskFile = writePskFile("psk", psk);
@@ -195,7 +202,7 @@ describe("PSK auth — server-required, client-supplied (Noise_NKpsk2)", () => {
     await ptySession.attach();
     await ptySession.waitForText("$", 5000);
 
-    // Server WITHOUT --psk-file.
+    // Server WITHOUT --psk-file generates and persists its own PSK.
     const server = track(
       ctx,
       Session.spawn(
@@ -217,11 +224,8 @@ describe("PSK auth — server-required, client-supplied (Noise_NKpsk2)", () => {
     const baseToken = extractTokenUrl(server.screenshot());
     const token = tokenWithSession(baseToken, ptySession.name);
 
-    // Client signals psk_required=1 via --psk-file, but the daemon
-    // has none. Construction-time error in beginHandshake. Note: the
-    // audit warn line is only attached when the responder ALSO has a
-    // PSK loaded — in this asymmetric case the failure surfaces via
-    // RelayConnection's normal onError → `Client <id> error:` line.
+    expect(new URL(baseToken).hash).toMatch(/\?psk=[A-Za-z0-9_-]{43}$/);
+    // The explicit client override differs from the URL's generated key.
     const client = track(
       ctx,
       Session.spawn(
@@ -231,7 +235,8 @@ describe("PSK auth — server-required, client-supplied (Noise_NKpsk2)", () => {
       ),
     );
 
-    await server.waitForText("client requested NKpsk2", 15000);
-    await server.waitForText("no PSK configured", 15000);
+    // The initiator detects the mismatched PSK while authenticating WELCOME;
+    // the responder cannot detect it until it receives encrypted app data.
+    await client.waitForText("ciphertext cannot be decrypted", 15000);
   }, 60000);
 });

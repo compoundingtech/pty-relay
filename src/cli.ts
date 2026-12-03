@@ -94,10 +94,10 @@ Options:
   --config-dir <dir>        Config directory (default: ~/.local/state/pty/relay)
   --passphrase-file <path>  Read passphrase from file (non-interactive)
   --psk-file <path>         Load a 32-byte PSK from <path> (43-char
-                              URL-safe-base64-no-padding, one line). When set,
-                              'local start' requires Noise_NKpsk2 from every
-                              client; 'connect' opts the client into NKpsk2
-                              against a PSK-required relay. Generate with
+                              URL-safe-base64-no-padding, one line).
+                              Self-hosted sessions always require NKpsk2;
+                              overrides the generated/stored daemon PSK or
+                              URL-carried client PSK. Generate with
                               'pty-relay psk-gen'. Also honored via
                               PTY_RELAY_PSK env (the file wins).
   --backend <b>             Storage backend for init: keychain|passphrase

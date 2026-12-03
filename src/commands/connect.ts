@@ -6,7 +6,6 @@ import {
   computeSecretHash,
   getWebSocketUrl,
   createToken,
-  NK,
   NKpsk2,
   type Pattern,
 } from "../crypto/index.ts";
@@ -19,15 +18,12 @@ import {
   isSshHost,
   saveKnownHost,
 } from "../relay/known-hosts.ts";
-import { loadPsk } from "../relay/psk.ts";
+import { loadTokenPsk } from "../relay/psk.ts";
 import type { SecretStore } from "../storage/secret-store.ts";
 import { openSecretStore } from "../storage/bootstrap.ts";
 import { log } from "../log.ts";
 
-/** Noise auth material chosen at connect-time. NK has no PSK; NKpsk2
- *  carries one 32-byte pre-shared key supplied by --psk-file /
- *  PTY_RELAY_PSK. Plumbed through attachSession → attemptConnect so
- *  every reconnect uses the same material. */
+/** Self-hosted NKpsk2 auth material, preserved across reconnects. */
 interface NoiseAuth {
   pattern: Pattern;
   preSharedKey?: Uint8Array;
@@ -48,9 +44,8 @@ export async function connect(
     session?: string;
     configDir?: string;
     passphraseFile?: string;
-    /** When set, route through Noise_NKpsk2 instead of NK and signal
-     *  `?psk_required=1` on the WS upgrade so the relay echoes the
-     *  pattern back to the daemon. Also honored from `PTY_RELAY_PSK`. */
+    /** Override the token URL's mandatory NKpsk2 PSK with a file.
+     *  Also honored from `PTY_RELAY_PSK`. */
     pskFile?: string;
   }
 ): Promise<void> {
@@ -190,14 +185,9 @@ export async function connect(
   // tack `?psk_required=1` on so the relay echoes `noise_pattern:
   // "NKpsk2"` back to the daemon in the `paired` message. Both peers
   // pick the pattern from the same signal.
-  const preSharedKey = await loadPsk({ pskFile: options?.pskFile });
-  const noiseAuth: NoiseAuth = preSharedKey
-    ? { pattern: NKpsk2, preSharedKey }
-    : { pattern: NK };
-  let wsUrl = getWebSocketUrl(parsed.host, "client", secretHash, undefined, parsed.clientToken ?? undefined);
-  if (preSharedKey) {
-    wsUrl += "&psk_required=1";
-  }
+  const preSharedKey = await loadTokenPsk(parsed, { pskFile: options?.pskFile });
+  const noiseAuth: NoiseAuth = { pattern: NKpsk2, preSharedKey };
+  const wsUrl = getWebSocketUrl(parsed.host, "client", secretHash, undefined, parsed.clientToken ?? undefined) + "&psk_required=1";
 
   const { store, passphrase } = await openSecretStore(options?.configDir, {
     interactive: true,
@@ -249,6 +239,7 @@ export function recordHostFromParsed(
     parsed.secret,
     undefined,
     parsed.clientToken ?? undefined,
+    parsed.preSharedKey,
   );
   saveKnownHost(parsed.host, baseUrl, store).catch(() => {});
 }
@@ -298,7 +289,7 @@ async function listAndPick(
   }
 
   // Build the URL with the session name and re-exec (preserve clientToken)
-  const sessionUrl = createToken(parsed.host, parsed.publicKey, parsed.secret, chosen, parsed.clientToken ?? undefined);
+  const sessionUrl = createToken(parsed.host, parsed.publicKey, parsed.secret, chosen, parsed.clientToken ?? undefined, parsed.preSharedKey);
 
   // Re-exec ourselves with the session in the URL — clean process, clean stdin
   const result = spawnSync(process.argv[0], [process.argv[1], "connect", sessionUrl], {
@@ -766,14 +757,9 @@ export async function connectEmbedded(
 
   const parsed = parseToken(tokenUrl);
   const secretHash = computeSecretHash(parsed.secret);
-  const preSharedKey = await loadPsk({ pskFile: options.pskFile });
-  const noiseAuth: NoiseAuth = preSharedKey
-    ? { pattern: NKpsk2, preSharedKey }
-    : { pattern: NK };
-  let wsUrl = getWebSocketUrl(parsed.host, "client", secretHash, undefined, parsed.clientToken ?? undefined);
-  if (preSharedKey) {
-    wsUrl += "&psk_required=1";
-  }
+  const preSharedKey = await loadTokenPsk(parsed, { pskFile: options.pskFile });
+  const noiseAuth: NoiseAuth = { pattern: NKpsk2, preSharedKey };
+  const wsUrl = getWebSocketUrl(parsed.host, "client", secretHash, undefined, parsed.clientToken ?? undefined) + "&psk_required=1";
 
   // Known-host persistence happens in attemptConnect's `onReady`
   // callback below — after the Noise handshake confirms the daemon's

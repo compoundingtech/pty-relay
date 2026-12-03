@@ -88,12 +88,14 @@ export async function localStatusCommand(opts: LocalStatusOpts): Promise<void> {
   let config: {
     publicKey: Uint8Array;
     secret: Uint8Array;
+    preSharedKey?: Uint8Array;
   } | null = null;
   try {
     const parsed = JSON.parse(new TextDecoder().decode(configBytes));
     const publicKey = base64OriginalDecode(parsed.publicKey);
     const secret = base64OriginalDecode(parsed.secret);
-    if (publicKey && secret) config = { publicKey, secret };
+    const preSharedKey = base64OriginalDecode(parsed.preSharedKey) ?? undefined;
+    if (publicKey && secret) config = { publicKey, secret, preSharedKey };
   } catch {
     // Fall through — corrupted config, surface as "unreadable"
   }
@@ -118,10 +120,12 @@ export async function localStatusCommand(opts: LocalStatusOpts): Promise<void> {
       daemon: daemonInfo,
       clients: clientStats,
     };
-    if (opts.showToken && config) {
+    if (opts.showToken && config?.preSharedKey) {
       // Token URL has the pairing secret in the fragment; gated on
       // --show-token like the text path below.
-      out.tokenUrl = buildStatusTokenUrl(dir, config.publicKey, config.secret);
+      out.tokenUrl = buildStatusTokenUrl(dir, config.publicKey, config.secret, config.preSharedKey);
+    } else if (opts.showToken && config) {
+      out.tokenError = "Restart `pty-relay local start` to migrate the PSK, then copy a fresh URL.";
     }
     console.log(JSON.stringify(out, null, 2));
     return;
@@ -158,13 +162,15 @@ export async function localStatusCommand(opts: LocalStatusOpts): Promise<void> {
     `  Clients:     ${clientStats.active} active, ${clientStats.pending} pending, ${clientStats.revoked} revoked`
   );
 
-  if (opts.showToken && config) {
+  if (opts.showToken && config?.preSharedKey) {
     console.log("");
     // Printed last so it's trivially easy to copy. The URL prefers the
     // tailscale-advertised hostname when `--tailscale` was set at
     // start time (via daemon-runtime.json), and falls back to
     // localhost when no runtime record is on disk.
-    console.log(`  Token URL:   ${osc8Link(buildStatusTokenUrl(dir, config.publicKey, config.secret))}`);
+    console.log(`  Token URL:   ${osc8Link(buildStatusTokenUrl(dir, config.publicKey, config.secret, config.preSharedKey))}`);
+  } else if (opts.showToken && config) {
+    console.log("  Restart `pty-relay local start` to migrate the PSK, then copy a fresh URL.");
   } else if (!opts.showToken) {
     console.log("");
     console.log(`  (Run \`pty-relay local status --show-token\` to print the token URL.)`);
@@ -288,6 +294,7 @@ function buildStatusTokenUrl(
   configDir: string,
   publicKey: Uint8Array,
   secret: Uint8Array,
+  preSharedKey: Uint8Array,
 ): string {
   // Prefer the daemon-runtime.json record the running daemon wrote on
   // boot (tailscale hostname when --tailscale was set, real port,
@@ -296,7 +303,7 @@ function buildStatusTokenUrl(
   // older daemons that haven't been restarted since this code shipped.
   const runtime = loadDaemonRuntime(configDir);
   if (runtime) {
-    return buildExternalTokenUrl(runtime, publicKey, secret, createToken);
+    return buildExternalTokenUrl(runtime, publicKey, secret, createToken, preSharedKey);
   }
-  return createToken("localhost:8099", publicKey, secret);
+  return createToken("localhost:8099", publicKey, secret, undefined, undefined, preSharedKey);
 }
