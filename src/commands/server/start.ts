@@ -28,6 +28,8 @@ import {
   handleSessionControlMessage,
   teardownSharedClient,
 } from "../start-shared.ts";
+import { decodeFrame, CONTROL_CHANNEL_ID, FRAME_TYPE } from "../../relay/channel-framing.ts";
+import { parseControlMessage } from "../../relay/channel-control.ts";
 
 /**
  * `pty-relay server start` — run the daemon half of a public-relay
@@ -187,9 +189,14 @@ export async function startCommand(
         // handshake is the gate.
       },
       onEncryptedMessage: (plaintext: Uint8Array) => {
-        // Channel-mux dispatcher routes channel-0 app messages to onApp
-        // (below) and DEFAULT_PTY_CHANNEL_ID frames to the bridge.
-        channel?.handlePlaintext(plaintext);
+        const cs = clients.get(clientId);
+        if (!cs) return;
+        dispatchPublicClientPlaintext(
+          plaintext,
+          cs.pairingHashId,
+          (bytes) => channel?.handlePlaintext(bytes),
+          () => teardownClient(clientId),
+        );
       },
       onPeerDisconnected: () => {
         teardownClient(clientId);
@@ -324,6 +331,30 @@ export async function startCommand(
   });
 
   primary.connect();
+}
+
+/** Enrollment grants minting only, never session or channel access. */
+export function dispatchPublicClientPlaintext(
+  plaintext: Uint8Array,
+  pairingHashId: string | undefined,
+  dispatch: (bytes: Uint8Array) => void,
+  reject: () => void,
+): void {
+  if (pairingHashId !== undefined) {
+    const decoded = decodeFrame(plaintext);
+    if (!decoded.ok || decoded.frame.channelId !== CONTROL_CHANNEL_ID ||
+        decoded.frame.type !== FRAME_TYPE.DATA) {
+      reject();
+      return;
+    }
+    const parsed = parseControlMessage(decoded.frame.payload);
+    if (!parsed.ok || parsed.kind !== "app" ||
+        (parsed.type !== "hello" && parsed.type !== "mint_request")) {
+      reject();
+      return;
+    }
+  }
+  dispatch(plaintext);
 }
 
 /** Decode a control frame and dispatch. Returns true if handled; false

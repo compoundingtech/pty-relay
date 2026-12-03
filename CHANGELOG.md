@@ -5,6 +5,13 @@ Pre-1.0 we reserve the right to break on minor bumps.
 
 ## [Unreleased]
 
+### Security
+
+- Public-relay preauth enrollment tunnels now close on anything other than
+  `hello` / `mint_request`, before session or channel dispatch. Registered
+  clients retain their normal session access. The existing join-client /
+  daemon framing mismatch is unchanged.
+
 ### Added
 
 - `pty-relay local start --mosh` (beta) — opt-in mosh-style predictive
