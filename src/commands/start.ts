@@ -14,6 +14,7 @@ import { loadPsk } from "../relay/psk.ts";
 import { EventFollower } from "@compoundingtech/pty/client";
 import { execFileSync, execSync, spawn as childSpawn } from "node:child_process";
 import type { Config } from "../crypto/index.ts";
+import { saveConfig } from "../crypto/keys.ts";
 import {
   loadClients,
   updateClients,
@@ -84,10 +85,8 @@ export async function start(
     tailscale?: boolean;
     autoApprove?: boolean;
     passphraseFile?: string;
-    /** Path to a `--psk-file`. When set, every per-client connection
-     *  requires Noise_NKpsk2 with this PSK; plain-NK clients are
-     *  refused. Honored from `PTY_RELAY_PSK` if this option is
-     *  omitted. */
+    /** Override the persisted Noise_NKpsk2 PSK with a file's key.
+     *  PTY_RELAY_PSK is honored when this option is omitted. */
     pskFile?: string;
     bind?: string;
     /** When true: web UI runs the latency tracker, shows the
@@ -132,13 +131,18 @@ export async function start(
   const label = (await loadLabel(store)) || os.hostname();
   const autoApprove = options?.autoApprove ?? false;
 
-  // PSK (Noise_NKpsk2) is opt-in. When configured, every per-client
-  // RelayConnection enforces NKpsk2 and refuses plain-NK clients;
-  // when null, the daemon stays in NK-only mode. See docs/psk-auth.md.
-  const preSharedKey = await loadPsk({ pskFile: options?.pskFile });
-  if (preSharedKey) {
-    console.log("PSK authentication enabled (Noise_NKpsk2).");
+  // Persist an explicit override before emitting URLs so invites and status
+  // use the same effective PSK as this daemon.
+  const overridePsk = await loadPsk({ pskFile: options?.pskFile });
+  const preSharedKey = overridePsk ?? config.preSharedKey;
+  if (!preSharedKey) {
+    throw new Error("Self-hosted PSK missing; restart `pty-relay local start` to migrate the config.");
   }
+  if (overridePsk) {
+    config.preSharedKey = overridePsk;
+    await saveConfig(store, config);
+  }
+  console.log("PSK authentication enabled (Noise_NKpsk2).");
 
   // Start the relay server, serving the web UI from the bundled browser client
   const htmlPath = path.resolve(import.meta.dirname, "../../browser/dist/index.html");
@@ -359,27 +363,21 @@ export async function start(
         teardownClient(clientId);
       },
     }, {
-      preSharedKey: preSharedKey ?? undefined,
-      // Per-attempt audit log line. Structured INFO; one line per
-      // handshake outcome (ok|fail). Matches docs/psk-auth.md §
-      // "Audit logging": no IP-blocklist, no rate-limit, just a
-      // record an operator can `grep psk_auth` on. Skipped entirely
-      // when no PSK is configured.
-      onPskAuthAttempt: preSharedKey
-        ? (event) => {
-            log("psk-auth", "attempt", {
-              clientId,
-              fingerprint: event.fingerprint,
-              outcome: event.outcome,
-              reason: event.reason,
-            });
-            if (event.outcome === "fail") {
-              console.warn(
-                `[psk-auth] client ${clientId} REJECTED — ${event.reason ?? "unknown"}`
-              );
-            }
-          }
-        : undefined,
+      preSharedKey,
+      // One audit record per handshake outcome; never log the PSK.
+      onPskAuthAttempt: (event) => {
+        log("psk-auth", "attempt", {
+          clientId,
+          fingerprint: event.fingerprint,
+          outcome: event.outcome,
+          reason: event.reason,
+        });
+        if (event.outcome === "fail") {
+          console.warn(
+            `[psk-auth] client ${clientId} REJECTED — ${event.reason ?? "unknown"}`
+          );
+        }
+      },
     });
 
     channel = new ChannelConnection(

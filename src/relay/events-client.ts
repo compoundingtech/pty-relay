@@ -5,7 +5,7 @@ import {
   computeSecretHash,
   getWebSocketUrl,
   Handshake,
-  NK,
+  NKpsk2,
   KK,
   Transport,
 } from "../crypto/index.ts";
@@ -14,6 +14,7 @@ import {
   ed25519SkToCurve25519,
 } from "../crypto/key-conversion.ts";
 import { buildPublicClientPairUrl } from "./public-server-url.ts";
+import { loadTokenPsk } from "./psk.ts";
 import {
   encodeFrame,
   decodeFrame,
@@ -124,6 +125,7 @@ export function subscribeRemoteEvents(
     if (closed) return;
 
     const parsed = parseToken(tokenUrl);
+    const preSharedKey = await loadTokenPsk(parsed);
     const secretHash = computeSecretHash(parsed.secret);
     const wsUrl = getWebSocketUrl(
       parsed.host,
@@ -131,7 +133,7 @@ export function subscribeRemoteEvents(
       secretHash,
       undefined,
       parsed.clientToken ?? undefined
-    );
+    ) + "&psk_required=1";
     log("events", "connect (self-hosted)", { url: redactAuthQuery(wsUrl) });
 
     const sock = new WebSocket(wsUrl);
@@ -159,9 +161,10 @@ export function subscribeRemoteEvents(
         }
         if (msg.type === "paired") {
           handshake = new Handshake({
-            pattern: NK,
+            pattern: NKpsk2,
             initiator: true,
             remoteStaticPublicKey: parsed.publicKey,
+            preSharedKey,
           });
           sock.send(handshake.writeMessage());
         } else if (msg.type === "waiting_for_approval") {

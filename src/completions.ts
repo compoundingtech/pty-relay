@@ -178,7 +178,7 @@ const COMMANDS: readonly CommandSpec[] = [
       { name: "cwd", desc: "Working directory for the spawned session" },
       { name: "session", desc: "Attach a named session" },
       { name: "tag", desc: "Tag the spawned session (k=v, repeatable)" },
-      { name: "psk-file", desc: "Opt into Noise_NKpsk2 with the PSK in <path>" },
+      { name: "psk-file", desc: "Override the token URL's Noise_NKpsk2 PSK" },
     ],
   },
   {
@@ -202,7 +202,7 @@ const COMMANDS: readonly CommandSpec[] = [
           { name: "bind", desc: "Bind address" },
           { name: "tailscale", desc: "Enable Tailscale HTTPS via 'tailscale serve'" },
           { name: "auto-approve", desc: "Skip the per-client approval TUI" },
-          { name: "psk-file", desc: "Require Noise_NKpsk2 using the PSK in <path>" },
+          { name: "psk-file", desc: "Override the generated/stored Noise_NKpsk2 PSK" },
           { name: "allow-new-sessions", desc: "Let remote clients spawn new pty sessions" },
           {
             name: "skip-allow-new-sessions-confirmation",

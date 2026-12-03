@@ -417,7 +417,8 @@ export async function clientsTui(
         config.publicKey,
         config.secret,
         undefined,
-        tokenId
+        tokenId,
+        config.preSharedKey
       );
 
       // Print on its own line ABOVE the TUI area so the user can copy it.

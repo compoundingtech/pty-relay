@@ -156,7 +156,10 @@ export function buildExternalTokenUrl(
     pk: Uint8Array,
     secret: Uint8Array,
     session?: string,
+    clientToken?: string,
+    preSharedKey?: Uint8Array,
   ) => string,
+  preSharedKey?: Uint8Array,
 ): string {
   if (runtime.tailscale) {
     const ts = runtime.tailscale;
@@ -166,7 +169,7 @@ export function buildExternalTokenUrl(
       (ts.scheme === "https" && ts.port === 443) ||
       (ts.scheme === "http" && ts.port === 80);
     const host = isDefault ? ts.hostname : `${ts.hostname}:${ts.port}`;
-    return createToken(host, publicKey, secret);
+    return createToken(host, publicKey, secret, undefined, undefined, preSharedKey);
   }
 
   // Non-tailscale: the daemon's own port + a localhost host. We could
@@ -174,5 +177,5 @@ export function buildExternalTokenUrl(
   // already saw the right URL on boot — falling back to localhost is
   // the safe option for `--show-token` (it Just Works on the same
   // machine; for cross-machine the operator uses the boot output).
-  return createToken(`localhost:${runtime.port}`, publicKey, secret);
+  return createToken(`localhost:${runtime.port}`, publicKey, secret, undefined, undefined, preSharedKey);
 }

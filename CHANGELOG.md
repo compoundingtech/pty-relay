@@ -12,6 +12,10 @@ Pre-1.0 we reserve the right to break on minor bumps.
   clients retain their normal session access. The existing join-client /
   daemon framing mismatch is not repaired: legacy raw JSON now causes an
   immediate tunnel close instead of the previous silent hang.
+- Self-hosted sessions now require Noise NKpsk2 in CLI and browser clients.
+  A generated 256-bit PSK is persisted with daemon config and included in
+  token URL fragments; old clients must upgrade and old URLs need replacing.
+  Public-relay enrollment NK and terminal KK remain classical-only.
 
 ### Added
 

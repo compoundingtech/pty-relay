@@ -62,7 +62,7 @@ export async function destroyTestContext(ctx: TestContext): Promise<void> {
 export function extractTokenUrl(screen: { lines: string[]; text: string }): string {
   const joined = screen.lines.join(" ");
   const match = joined.match(
-    /(http:\/\/localhost:\d+#[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+)/
+    /(http:\/\/localhost:\d+#[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+)?\?psk=[A-Za-z0-9_\-]{43})/
   );
   if (!match) {
     throw new Error(

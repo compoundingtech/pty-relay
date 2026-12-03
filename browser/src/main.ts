@@ -2,6 +2,8 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import sodium from "libsodium-wrappers-sumo";
+import { Handshake as NoiseHandshake, NKpsk2 } from "../../src/crypto/noise.ts";
+import { parseTokenFragment, TOKEN_UPGRADE_MESSAGE } from "./token.ts";
 import {
   encodeFrame as ch_encodeFrame,
   decodeFrame as ch_decodeFrame,
@@ -19,158 +21,14 @@ const MSG_RESIZE = 3;
 const MSG_EXIT = 4;
 const MSG_SCREEN = 5;
 
-const DH_LEN = 32;
-const KEY_LEN = 32;
-const NONCE_LEN = 12;
-const HASH_LEN = 64;
-const MAX_NONCE = 0xFFFFFFFFFFFFFFFFn;
-const PROTOCOL_NAME = "Noise_NK_25519_ChaChaPoly_BLAKE2b";
-
 // ── Utilities ──
-
-function base64urlDecode(input: string): Uint8Array {
-  let s = input.replace(/-/g, "+").replace(/_/g, "/");
-  while (s.length % 4) s += "=";
-  const bin = atob(s);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}
 
 async function sha256hex(data: Uint8Array): Promise<string> {
   const hash = await crypto.subtle.digest("SHA-256", new Uint8Array(data));
   return Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function nonceFromCounter(n: bigint): Uint8Array {
-  const buf = new Uint8Array(NONCE_LEN);
-  const view = new DataView(buf.buffer);
-  view.setUint32(4, Number(n & 0xFFFFFFFFn), true);
-  view.setUint32(8, Number((n >> 32n) & 0xFFFFFFFFn), true);
-  return buf;
-}
-
-// ── Noise NK handshake ──
-
-class CipherState {
-  k: Uint8Array | null;
-  n: bigint;
-  constructor(k?: Uint8Array | null) {
-    this.k = k || null;
-    this.n = 0n;
-  }
-  hasKey(): boolean {
-    return this.k !== null;
-  }
-  encryptWithAd(ad: Uint8Array, plaintext: Uint8Array): Uint8Array {
-    if (!this.k) throw new Error("No key");
-    if (this.n >= MAX_NONCE) throw new Error("Nonce exhausted");
-    const nonce = nonceFromCounter(this.n);
-    this.n++;
-    return sodium.crypto_aead_chacha20poly1305_ietf_encrypt(plaintext, ad, null, nonce, this.k);
-  }
-  decryptWithAd(ad: Uint8Array, ciphertext: Uint8Array): Uint8Array {
-    if (!this.k) throw new Error("No key");
-    if (this.n >= MAX_NONCE) throw new Error("Nonce exhausted");
-    const nonce = nonceFromCounter(this.n);
-    this.n++;
-    return sodium.crypto_aead_chacha20poly1305_ietf_decrypt(null, ciphertext, ad, nonce, this.k);
-  }
-}
-
-function hmacBlake2b(key: Uint8Array, data: Uint8Array): Uint8Array {
-  const blockSize = 128;
-  const keyBlock = new Uint8Array(blockSize);
-  if (key.length > blockSize) keyBlock.set(sodium.crypto_generichash(HASH_LEN, key, null));
-  else keyBlock.set(key);
-  const ipad = new Uint8Array(blockSize);
-  const opad = new Uint8Array(blockSize);
-  for (let i = 0; i < blockSize; i++) {
-    ipad[i] = keyBlock[i] ^ 54;
-    opad[i] = keyBlock[i] ^ 92;
-  }
-  const inner = new Uint8Array(blockSize + data.length);
-  inner.set(ipad);
-  inner.set(data, blockSize);
-  const innerHash = sodium.crypto_generichash(HASH_LEN, inner, null);
-  const outer = new Uint8Array(blockSize + HASH_LEN);
-  outer.set(opad);
-  outer.set(innerHash, blockSize);
-  return sodium.crypto_generichash(HASH_LEN, outer, null);
-}
-
-function hkdf(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array] {
-  const tempKey = hmacBlake2b(ck, ikm);
-  const out1 = hmacBlake2b(tempKey, new Uint8Array([1]));
-  const in2 = new Uint8Array(out1.length + 1);
-  in2.set(out1);
-  in2[out1.length] = 2;
-  const out2 = hmacBlake2b(tempKey, in2);
-  sodium.memzero(tempKey);
-  return [out1, out2];
-}
-
-class SymmetricState {
-  h: Uint8Array;
-  ck: Uint8Array;
-  cipher: CipherState;
-  constructor() {
-    const proto = new TextEncoder().encode(PROTOCOL_NAME);
-    this.h = new Uint8Array(HASH_LEN);
-    this.h.set(proto);
-    this.ck = new Uint8Array(this.h);
-    this.cipher = new CipherState();
-  }
-  mixHash(data: Uint8Array): void {
-    const c = new Uint8Array(this.h.length + data.length);
-    c.set(this.h);
-    c.set(data, this.h.length);
-    this.h = sodium.crypto_generichash(HASH_LEN, c, null);
-  }
-  mixKey(ikm: Uint8Array): void {
-    const oldCk = this.ck;
-    const [newCk, tempK] = hkdf(this.ck, ikm);
-    this.ck = newCk;
-    this.cipher = new CipherState(tempK.slice(0, KEY_LEN));
-    sodium.memzero(oldCk);
-    sodium.memzero(tempK);
-    sodium.memzero(ikm);
-  }
-  // encryptAndHash / decryptAndHash wrap the current CipherState so the
-  // empty-payload AEAD tag at the end of each handshake message is
-  // transmitted and verified. Required for wire compatibility with the
-  // spec-compliant TS engine in src/crypto/noise.ts.
-  encryptAndHash(plaintext: Uint8Array): Uint8Array {
-    if (!this.cipher.hasKey()) {
-      this.mixHash(plaintext);
-      return plaintext;
-    }
-    const ciphertext = this.cipher.encryptWithAd(this.h, plaintext);
-    this.mixHash(ciphertext);
-    return ciphertext;
-  }
-  decryptAndHash(ciphertext: Uint8Array): Uint8Array {
-    if (!this.cipher.hasKey()) {
-      this.mixHash(ciphertext);
-      return ciphertext;
-    }
-    const plaintext = this.cipher.decryptWithAd(this.h, ciphertext);
-    this.mixHash(ciphertext);
-    return plaintext;
-  }
-  split(): [CipherState, CipherState] {
-    const [k1, k2] = hkdf(this.ck, new Uint8Array(0));
-    const result: [CipherState, CipherState] = [
-      new CipherState(k1.slice(0, KEY_LEN)),
-      new CipherState(k2.slice(0, KEY_LEN)),
-    ];
-    sodium.memzero(this.ck);
-    sodium.memzero(this.h);
-    sodium.memzero(k1);
-    sodium.memzero(k2);
-    return result;
-  }
-}
+// ── Noise NKpsk2 handshake ──
 
 interface Transport {
   encrypt(p: Uint8Array): Uint8Array;
@@ -182,65 +40,29 @@ interface Handshake {
   readWelcome(welcomeMsg: Uint8Array): Transport;
 }
 
-// Noise NK initiator, wire-compatible with src/crypto/noise.ts's
-// `Handshake({pattern: NK, initiator: true, ...})`. Each handshake
-// message ends with encryptAndHash(empty) — a 16-byte AEAD tag — per
-// Noise spec § 5.3. Both the hello we send and the welcome we parse
-// carry (ephemeral + 16-byte tag).
-const AEAD_TAG_LEN = 16;
-
-function initiatorHandshake(responderPubKey: Uint8Array): Handshake {
-  const ss = new SymmetricState();
-  // Pre-message: responder's static is pre-known, mixed into the hash
-  // before any wire bytes.
-  ss.mixHash(responderPubKey);
-
-  // -> e, es
-  const { publicKey: ePub, privateKey: ePriv } = sodium.crypto_box_keypair();
-  ss.mixHash(ePub);
-  const dh1 = sodium.crypto_scalarmult(ePriv, responderPubKey);
-  ss.mixKey(dh1);
-  // encryptAndHash on an empty payload after mixKey produces just the
-  // AEAD tag. Append it to the ephemeral pubkey to form the full hello.
-  const helloTag = ss.encryptAndHash(new Uint8Array(0));
-  const hello = concatBytes([ePub, helloTag]);
-
-  function readWelcome(welcomeMsg: Uint8Array): Transport {
-    // <- e, ee — welcome is (remote ephemeral + AEAD tag).
-    if (welcomeMsg.length !== DH_LEN + AEAD_TAG_LEN) {
-      throw new Error(
-        `Bad WELCOME size: expected ${DH_LEN + AEAD_TAG_LEN}, got ${welcomeMsg.length}`
-      );
-    }
-    const re = welcomeMsg.subarray(0, DH_LEN);
-    const tag = welcomeMsg.subarray(DH_LEN);
-    ss.mixHash(re);
-    const dh2 = sodium.crypto_scalarmult(ePriv, re);
-    ss.mixKey(dh2);
-    // decryptAndHash verifies the AEAD tag against the current hash.
-    // Its return is an empty plaintext; we only care about the side
-    // effect of proving the responder saw the same transcript.
-    ss.decryptAndHash(new Uint8Array(tag));
-    sodium.memzero(ePriv);
-    const [c1, c2] = ss.split();
-    return {
-      encrypt: (p: Uint8Array) => c1.encryptWithAd(new Uint8Array(0), p),
-      decrypt: (c: Uint8Array) => c2.decryptWithAd(new Uint8Array(0), c),
-    };
-  }
-  return { hello, readWelcome };
-}
-
-function concatBytes(chunks: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
-  return out;
+function initiatorHandshake(responderPubKey: Uint8Array, preSharedKey: Uint8Array): Handshake {
+  const handshake = new NoiseHandshake({
+    pattern: NKpsk2,
+    initiator: true,
+    remoteStaticPublicKey: responderPubKey,
+    preSharedKey,
+  });
+  const hello = handshake.writeMessage();
+  return {
+    hello,
+    readWelcome(welcomeMsg: Uint8Array): Transport {
+      if (welcomeMsg.length !== 48) {
+        throw new Error(`Bad WELCOME size: expected 48, got ${welcomeMsg.length}`);
+      }
+      handshake.readMessage(welcomeMsg);
+      const { send, recv } = handshake.split();
+      const empty = new Uint8Array(0);
+      return {
+        encrypt: (p) => send.encryptWithAd(empty, p),
+        decrypt: (c) => recv.decryptWithAd(empty, c),
+      };
+    },
+  };
 }
 
 // ── PTY packet framing ──
@@ -371,6 +193,7 @@ interface Token {
   publicKey: Uint8Array;
   publicKeyB64: string;
   secret: Uint8Array;
+  preSharedKey: Uint8Array;
   clientToken: string | null;
 }
 
@@ -385,34 +208,23 @@ declare global {
 }
 
 function parseToken(): Token | null {
-  if (window.PTY_RELAY_TOKEN) return window.PTY_RELAY_TOKEN;
-  const fragment = window.location.hash.slice(1);
-  if (!fragment || !fragment.includes(".")) return null;
-  const parts = fragment.split(".");
-  if (parts.length < 2 || parts.length > 3) return null;
-  const [keyB64, secretB64] = parts;
-  // Prefer a fragment-supplied token (e.g. from a pre-auth invite URL).
-  // Fall back to a locally stored one for the bookmarked case.
-  let clientToken: string | null = parts.length === 3 ? parts[2] : null;
-  if (!clientToken) {
-    clientToken = loadStoredClientToken(window.location.host, keyB64);
+  if (window.PTY_RELAY_TOKEN) {
+    if (!(window.PTY_RELAY_TOKEN.preSharedKey instanceof Uint8Array) ||
+        window.PTY_RELAY_TOKEN.preSharedKey.length !== 32) {
+      throw new Error(TOKEN_UPGRADE_MESSAGE);
+    }
+    return window.PTY_RELAY_TOKEN;
   }
-  try {
-    const publicKey = base64urlDecode(keyB64);
-    const secret = base64urlDecode(secretB64);
-    if (publicKey.length !== 32 || secret.length !== 32) return null;
-    const pathSession = window.location.pathname.slice(1);
-    return {
-      host: window.location.host,
-      session: pathSession || null,
-      publicKey,
-      publicKeyB64: keyB64,
-      secret,
-      clientToken,
-    };
-  } catch {
-    return null;
-  }
+  const credentials = parseTokenFragment(window.location.hash.slice(1));
+  if (!credentials) return null;
+  return {
+    ...credentials,
+    host: window.location.host,
+    session: window.location.pathname.slice(1) || null,
+    // Prefer the invite's token, then the bookmarked browser's approval.
+    clientToken: credentials.clientToken ||
+      loadStoredClientToken(window.location.host, credentials.publicKeyB64),
+  };
 }
 
 // ── DOM refs ──
@@ -1936,11 +1748,11 @@ function connectToRelay(): void {
   sessionAttached = false;
   packetParser = new PacketParser();
   showStatus("Connecting...");
-  const handshake = initiatorHandshake(token.publicKey);
+  const handshake = initiatorHandshake(token.publicKey, token.preSharedKey);
   let handshakeComplete = false;
   sha256hex(token.secret).then((secretHash) => {
     const scheme = location.protocol === "https:" ? "wss" : "ws";
-    let wsUrl = `${scheme}://${token!.host}/ws?role=client&secret_hash=${secretHash}`;
+    let wsUrl = `${scheme}://${token!.host}/ws?role=client&secret_hash=${secretHash}&psk_required=1`;
     if (token!.clientToken) {
       wsUrl += `&client_token=${encodeURIComponent(token!.clientToken)}`;
     }
@@ -2091,9 +1903,15 @@ async function main(): Promise<void> {
   showStatus("Initializing crypto…");
   await sodium.ready;
   showStatus("Parsing token…");
-  token = parseToken();
+  try {
+    token = parseToken();
+  } catch (err) {
+    if (!(err instanceof Error) || err.message !== TOKEN_UPGRADE_MESSAGE) throw err;
+    showStatus(TOKEN_UPGRADE_MESSAGE);
+    return;
+  }
   if (!token) {
-    showStatus("Invalid token URL. Expected: https://host/session#key.secret");
+    showStatus("Invalid token URL. Get a new token URL: https://host/session#key.secret?psk=…");
     return;
   }
   showStatus(`Connecting to ${token.host}…`);

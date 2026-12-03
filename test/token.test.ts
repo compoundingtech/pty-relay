@@ -10,12 +10,39 @@ import {
   computeSecretHash,
   getWebSocketUrl,
 } from "../src/crypto/token.ts";
+import { loadTokenPsk } from "../src/relay/psk.ts";
 
 beforeAll(async () => {
   await ready();
 });
 
 describe("createToken", () => {
+  it("roundtrips a PSK with an approval token without exposing it to HTTP", async () => {
+    const { publicKey } = generateKeypair();
+    const secret = generateSecret();
+    const psk = generateSecret();
+    const url = createToken("relay.example.com", publicKey, secret, "shell", "approval", psk);
+    expect(new URL(url).search).toBe("");
+    const parsed = parseToken(url);
+    expect(parsed.preSharedKey).toEqual(psk);
+    expect(parsed.clientToken).toBe("approval");
+    expect(parsed.session).toBe("shell");
+    expect(await loadTokenPsk(parsed, { envVar: null })).toEqual(psk);
+  });
+
+  it("refuses self-hosted legacy URLs without silently choosing NK", async () => {
+    const { publicKey } = generateKeypair();
+    const parsed = parseToken(createToken("localhost:4000", publicKey, generateSecret()));
+    await expect(loadTokenPsk(parsed, { envVar: null })).rejects.toThrow("fresh token URL");
+  });
+
+  it("rejects a malformed or short PSK in a token", () => {
+    const { publicKey } = generateKeypair();
+    const url = createToken("localhost:4000", publicKey, generateSecret());
+    expect(() => parseToken(`${url}?psk=AA`)).toThrow("PSK in token must be 32 bytes");
+    expect(() => parseToken(`${url}?psk=!!!`)).toThrow("Invalid base64url PSK");
+  });
+
   it("produces a valid http:// URL for localhost", () => {
     const { publicKey } = generateKeypair();
     const secret = generateSecret();

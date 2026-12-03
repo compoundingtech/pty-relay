@@ -65,7 +65,7 @@ export function formatUpgradeRejection(status: number, body: string): string {
  *                                    WS upgrade; daemon must hold the
  *                                    matching PSK or it refuses to
  *                                    handshake.
- *   - Neither                     → self-hosted paired (NK).
+ *   - Neither                     → obsolete self-hosted NK (refused).
  */
 export interface PairedMeta {
   /** Present for enrollment peers; the daemon uses it as the
@@ -107,10 +107,8 @@ export interface RelayEvents {
  * `ss`/`es`/`se`).
  */
 /**
- * Optional auth material a RelayConnection may carry. Today: a PSK for
- * `Noise_NKpsk2`. The daemon loads this at startup from `--psk-file` /
- * `PTY_RELAY_PSK` (see `src/relay/psk.ts`) and passes it to every
- * per-client RelayConnection.
+ * Optional auth material a RelayConnection may carry: the effective
+ * persisted PSK for self-hosted Noise_NKpsk2 connections.
  */
 export interface RelayAuth {
   preSharedKey?: Uint8Array;
@@ -339,6 +337,9 @@ export class RelayConnection {
       // Synchronous: libsodium's Ed25519→Curve25519 is a pure call,
       // and `await sodium.ready` happened globally at daemon start.
       remoteStaticPublicKey = sodium.crypto_sign_ed25519_pk_to_curve25519(edBytes);
+    } else if (meta.pairing_hash_id) {
+      // Public enrollment is classical NK, independent of local PSK state.
+      pattern = NK;
     } else if (meta.noise_pattern === "NKpsk2") {
       // Client signaled `?psk_required=1` at the WS upgrade. Refuse
       // if we don't actually have a PSK loaded — better a clean
@@ -346,7 +347,7 @@ export class RelayConnection {
       // two messages in.
       if (!this.auth.preSharedKey) {
         const reason =
-          "client requested NKpsk2 but this daemon has no PSK configured (start with --psk-file or PTY_RELAY_PSK)";
+          "client requested NKpsk2 but this daemon has no PSK configured; restart `pty-relay local start` to migrate the config and obtain a fresh URL";
         this.auth.onPskAuthAttempt?.({ outcome: "fail", fingerprint: "-", reason });
         throw new Error(reason);
       }
@@ -354,16 +355,10 @@ export class RelayConnection {
       preSharedKey = this.auth.preSharedKey;
       this.pskAuthFingerprint = pskFingerprint(preSharedKey);
     } else {
-      // Plain NK pairing. If we have a PSK loaded, refuse — operator
-      // explicitly enabled PSK auth and a non-PSK client shouldn't
-      // be able to slip past it.
-      if (this.auth.preSharedKey) {
-        const reason =
-          "daemon has PSK configured; refusing non-PSK pairing (client must pass `?psk_required=1`)";
-        this.auth.onPskAuthAttempt?.({ outcome: "fail", fingerprint: "-", reason });
-        throw new Error(reason);
-      }
-      pattern = NK;
+      const reason =
+        "Self-hosted pairing requires Noise_NKpsk2; refusing non-PSK pairing. Upgrade your client and copy a fresh URL from `pty-relay local status --show-token` after restarting the daemon.";
+      this.auth.onPskAuthAttempt?.({ outcome: "fail", fingerprint: "-", reason });
+      throw new Error(reason);
     }
 
     // Assign handshake FIRST, then flip state. If this order is

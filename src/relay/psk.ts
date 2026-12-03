@@ -110,6 +110,21 @@ export async function loadPsk(opts: LoadPskOptions = {}): Promise<Uint8Array | n
   return bytes;
 }
 
+/** Resolve mandatory self-hosted PSK; old URLs never silently downgrade. */
+export async function loadTokenPsk(
+  token: { preSharedKey?: Uint8Array },
+  opts: LoadPskOptions = {},
+): Promise<Uint8Array> {
+  const key = await loadPsk(opts) ?? token.preSharedKey;
+  if (!key) {
+    throw new Error(
+      "Self-hosted connections require Noise_NKpsk2. Get a fresh token URL from the upgraded daemon (local status --show-token), or supply --psk-file / PTY_RELAY_PSK.",
+    );
+  }
+  token.preSharedKey = key;
+  return key;
+}
+
 /**
  * Generate a fresh PSK as a 43-char URL-safe-base64-no-padding
  * string. The encoding the operator pastes into `PTY_RELAY_PSK` /

@@ -4,19 +4,21 @@ import {
   computeSecretHash,
   getWebSocketUrl,
   Handshake,
-  NK,
+  NKpsk2,
   Transport,
 } from "../crypto/index.ts";
 import WebSocket from "ws";
 import { log } from "../log.ts";
+import { loadTokenPsk } from "../relay/psk.ts";
 
 export async function list(tokenUrl: string): Promise<void> {
   await ready();
   log("cli", "list (one-shot token) begin");
 
   const parsed = parseToken(tokenUrl);
+  const preSharedKey = await loadTokenPsk(parsed);
   const secretHash = computeSecretHash(parsed.secret);
-  const wsUrl = getWebSocketUrl(parsed.host, "client", secretHash);
+  const wsUrl = getWebSocketUrl(parsed.host, "client", secretHash, undefined, parsed.clientToken ?? undefined) + "&psk_required=1";
 
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
@@ -32,9 +34,10 @@ export async function list(tokenUrl: string): Promise<void> {
         const msg = JSON.parse(event.data);
         if (msg.type === "paired") {
           initiator = new Handshake({
-            pattern: NK,
+            pattern: NKpsk2,
             initiator: true,
             remoteStaticPublicKey: parsed.publicKey,
+            preSharedKey,
           });
           ws.send(initiator.writeMessage());
         } else if (msg.type === "error") {

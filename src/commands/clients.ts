@@ -282,7 +282,8 @@ export async function clientsInvite(
       config.publicKey,
       config.secret,
       undefined,
-      tokenId
+      tokenId,
+      config.preSharedKey
     );
     console.log(`Invite token: ${tokenId.slice(0, 8)}`);
     console.log(`Invite URL: ${url}`);

@@ -4,7 +4,7 @@ import {
   computeSecretHash,
   getWebSocketUrl,
   Handshake,
-  NK,
+  NKpsk2,
   KK,
   Transport,
   type Pattern,
@@ -18,6 +18,7 @@ import {
 } from "../crypto/key-conversion.ts";
 import { buildPublicClientPairUrl } from "./public-server-url.ts";
 import { formatUpgradeRejection } from "./relay-connection.ts";
+import { loadTokenPsk } from "./psk.ts";
 import {
   encodeFrame,
   decodeFrame,
@@ -60,6 +61,7 @@ export async function sendRemoteCommand<TResponse = unknown>(
   await ready();
 
   const parsed = parseToken(tokenUrl);
+  const preSharedKey = await loadTokenPsk(parsed);
   const secretHash = computeSecretHash(parsed.secret);
   const wsUrl = getWebSocketUrl(
     parsed.host,
@@ -67,11 +69,11 @@ export async function sendRemoteCommand<TResponse = unknown>(
     secretHash,
     undefined,
     parsed.clientToken ?? undefined
-  );
+  ) + "&psk_required=1";
 
   return sendOverTunnel<TResponse>(
     wsUrl,
-    { pattern: NK, remoteStaticPublicKey: parsed.publicKey },
+    { pattern: NKpsk2, remoteStaticPublicKey: parsed.publicKey, preSharedKey },
     request,
     timeoutMs
   );
@@ -173,6 +175,7 @@ interface NoiseConfig {
   pattern: Pattern;
   remoteStaticPublicKey: Uint8Array;
   staticKeys?: { publicKey: Uint8Array; privateKey: Uint8Array };
+  preSharedKey?: Uint8Array;
 }
 
 /** Core Noise one-shot: connect, handshake, send request, resolve with
@@ -243,6 +246,7 @@ function sendOverTunnel<TResponse>(
             initiator: true,
             remoteStaticPublicKey: noise.remoteStaticPublicKey,
             staticKeys: noise.staticKeys,
+            preSharedKey: noise.preSharedKey,
           });
           const hello = handshake.writeMessage();
           log("ws-oneshot", "noise hello", { bytes: hello.length });

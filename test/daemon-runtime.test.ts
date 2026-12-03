@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -133,6 +133,12 @@ describe("buildExternalTokenUrl", () => {
     };
     const url = buildExternalTokenUrl(runtime, pk, secret, fakeCreateToken);
     expect(url).toBe("proto://example.ts.net:8443#fakepk.fakesecret");
+    const psk = new Uint8Array(32).fill(7);
+    const createToken = vi.fn(fakeCreateToken);
+    buildExternalTokenUrl(runtime, pk, secret, createToken, psk);
+    expect(createToken).toHaveBeenCalledWith(
+      "example.ts.net:8443", pk, secret, undefined, undefined, psk
+    );
   });
 
   it("falls back to localhost:<port> when no tailscale", () => {
@@ -143,6 +149,12 @@ describe("buildExternalTokenUrl", () => {
     };
     const url = buildExternalTokenUrl(runtime, pk, secret, fakeCreateToken);
     expect(url).toBe("proto://localhost:9000#fakepk.fakesecret");
+    const psk = new Uint8Array(32).fill(9);
+    const createToken = vi.fn(fakeCreateToken);
+    buildExternalTokenUrl(runtime, pk, secret, createToken, psk);
+    expect(createToken).toHaveBeenCalledWith(
+      "localhost:9000", pk, secret, undefined, undefined, psk
+    );
   });
 
   it("respects the http scheme + custom port on tailscale", () => {
