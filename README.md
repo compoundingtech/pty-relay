@@ -93,6 +93,25 @@ the effective key is saved so invites and status URLs carry the same key.
 The PSK stays in the URL fragment, never the HTTP query. Treat the entire
 URL as a secret. Upgrade both endpoints and replace old bookmarks/peer URLs
 with `pty-relay local status --show-token`; old NK-only clients are refused.
+Browsers retain the complete fragment, including `?psk=`, in history,
+bookmarks, sync, and session restore. Clear those copies on devices/accounts
+that must no longer hold the key. Revoking a client approval token does not
+rotate the daemon-wide PSK or erase copies of it.
+
+To rotate the PSK:
+
+1. Stop the self-hosted daemon.
+2. Generate a new key into a protected file:
+   `umask 077; pty-relay psk-gen > /secure/path/relay.psk`.
+3. Restart with `pty-relay local start --psk-file /secure/path/relay.psk`
+   (plus your usual flags). The effective key is persisted; update/remove
+   any old `PTY_RELAY_PSK` or `--psk-file` override on subsequent starts.
+4. Replace all client bookmarks, invites, saved known-host and peers-file
+   URLs with the newly printed URL; clients using explicit PSK overrides
+   must receive the new key securely too.
+
+Rotation protects future sessions, not recordings protected by an old
+PSK that was already exposed.
 
 For maximum security, drop the convenience flags:
 
@@ -431,10 +450,9 @@ has to re-approve, every public-relay device has to re-enroll.
 - Public-relay enrollment **NK** also remains classical-only. The normal
   `client join` exchanges a short-lived mint request (client public key,
   label, role, nonce, expiry) and minter-signed response, then closes.
-  The current daemon does not restrict an enrollment tunnel to those
-  messages: an authorized preauth peer can also request session operations
-  and terminal I/O, subject to existing daemon flags. This is not
-  handshake-only protection. Hybrid Noise is deferred for both public paths.
+  Enrollment tunnels accept only `hello` / `mint_request`; session operations,
+  channel opens, and terminal data close the connection. That enrollment
+  traffic is still classical NK. Hybrid Noise is deferred for both public paths.
 - PSK compromise exposes recorded self-hosted sessions if X25519 is also
   broken; this is not a post-quantum identity/signature migration.
 

@@ -24,8 +24,8 @@
  *
  * `<url>` is EITHER:
  *   `ssh://[user@]host[:port]`                       → `KnownHost.sshUrl`
- *   `http://host[:port][/session]#pk.secret[.tok]`   → `KnownHost.url`
- *   `https://host[:port][/session]#pk.secret[.tok]`  → `KnownHost.url`
+ *   `http://host[:port][/session]#pk.secret[.tok][?psk=…]`   → `KnownHost.url`
+ *   `https://host[:port][/session]#pk.secret[.tok][?psk=…]`  → `KnownHost.url`
  *
  * Auto-label: the host's bare hostname (user/port stripped) for ssh,
  * and the URL's host for https. Matches the phase-1 add-flow's
@@ -43,13 +43,13 @@ import { parseSshUrl, looksLikeSshUrl } from "./transport-ssh.ts";
 import type { KnownHost } from "./known-hosts.ts";
 import { log } from "../log.ts";
 
-/** Cheap shape check for `<scheme>://host[:port][/session]#pk.secret[.tok]`.
+/** Cheap shape check for `<scheme>://host[:port][/session]#pk.secret[.tok][?psk=…]`.
  *  We don't decode the base64url here — `parseToken` does the
  *  cryptographic length checks at use time and would fail with a
  *  clear error there. Parse-time goal is just "looks like a token
  *  URL, not a typo." */
 const TOKEN_URL_SHAPE =
-  /^https?:\/\/[^/#\s]+(?:\/[^#\s]*)?#[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?$/;
+  /^https?:\/\/[^/#\s]+(?:\/[^#\s]*)?#[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?(?:\?psk=[A-Za-z0-9_-]{43})?$/;
 
 /** Resolved path the peers file would be read from. `null` when none of
  *  the search locations have a file. Exposed so `pty-relay doctor`

@@ -427,6 +427,18 @@ var base64urlDecode = (input) => {
 var parseTokenFragment = (fragment) => {
   const queryStart = fragment.indexOf("?");
   const credentials = queryStart === -1 ? fragment : fragment.slice(0, queryStart);
+  const parts = credentials.split(".");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const [keyB64, secretB64] = parts;
+  let publicKey;
+  let secret;
+  try {
+    publicKey = base64urlDecode(keyB64);
+    secret = base64urlDecode(secretB64);
+  } catch {
+    return null;
+  }
+  if (publicKey.length !== 32 || secret.length !== 32) return null;
   const params = new URLSearchParams(queryStart === -1 ? "" : fragment.slice(queryStart + 1));
   const pskValues = params.getAll("psk");
   if (pskValues.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(pskValues[0])) {
@@ -434,23 +446,13 @@ var parseTokenFragment = (fragment) => {
   }
   const preSharedKey = base64urlDecode(pskValues[0]);
   if (preSharedKey.length !== 32) throw new Error(TOKEN_UPGRADE_MESSAGE);
-  const parts = credentials.split(".");
-  if (parts.length < 2 || parts.length > 3) return null;
-  const [keyB64, secretB64] = parts;
-  try {
-    const publicKey = base64urlDecode(keyB64);
-    const secret = base64urlDecode(secretB64);
-    if (publicKey.length !== 32 || secret.length !== 32) return null;
-    return {
-      publicKey,
-      publicKeyB64: keyB64,
-      secret,
-      preSharedKey,
-      clientToken: parts.length === 3 ? parts[2] : null
-    };
-  } catch {
-    return null;
-  }
+  return {
+    publicKey,
+    publicKeyB64: keyB64,
+    secret,
+    preSharedKey,
+    clientToken: parts.length === 3 ? parts[2] : null
+  };
 };
 
 // src/relay/channel-framing.ts
@@ -508,7 +510,7 @@ function decodeFrame(bytes) {
   return { ok: true, frame: { channelId, type, payload } };
 }
 
-// ../../../../../pty-original-experiment/refs/heads/schickling-assistant/2026-12-02-pqc-relay-build-support/src/tui/fuzzy.ts
+// ../pty/src/tui/fuzzy.ts
 function fuzzyMatch(query, target) {
   if (query.length === 0) return { match: true, score: 1 };
   const q = query.toLowerCase();
@@ -2914,7 +2916,13 @@ async function main() {
   showStatus("Initializing crypto\u2026");
   await sodium2.ready;
   showStatus("Parsing token\u2026");
-  token = parseToken();
+  try {
+    token = parseToken();
+  } catch (err) {
+    if (!(err instanceof Error) || err.message !== TOKEN_UPGRADE_MESSAGE) throw err;
+    showStatus(TOKEN_UPGRADE_MESSAGE);
+    return;
+  }
   if (!token) {
     showStatus("Invalid token URL. Get a new token URL: https://host/session#key.secret?psk=\u2026");
     return;

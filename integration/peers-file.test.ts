@@ -5,9 +5,12 @@ import * as os from "node:os";
 import { spawnSync } from "node:child_process";
 import {
   CLI_ENTRY,
+  Session,
   createTestContext,
   destroyTestContext,
   integEnv,
+  extractTokenUrl,
+  getPort,
   type TestContext,
 } from "./helpers/index.ts";
 
@@ -188,10 +191,10 @@ describe("peers file — declarative provisioning", () => {
     expect(readCallLog()).toContain("alex@web1.example.com pty list --json");
   });
 
-  it("supports a mixed ssh + https://#pk.secret peers file", () => {
+  it("supports a mixed ssh + https://#pk.secret?psk=… peers file", () => {
     const pk = "A".repeat(43);
     const sec = "B".repeat(43);
-    const tokenUrl = `https://relay.example.com#${pk}.${sec}`;
+    const tokenUrl = `https://relay.example.com#${pk}.${sec}?psk=${"C".repeat(43)}`;
     fs.writeFileSync(
       peersFile,
       `# fleet roster\nssh://web1.example.com\n${tokenUrl}  remote-relay\n`,
@@ -208,6 +211,61 @@ describe("peers file — declarative provisioning", () => {
     // for this test; we're verifying the loader, not the dial.
     expect(typeof remote.error).toBe("string");
   });
+
+  it("connects to a local PSK relay through a declarative peer", async () => {
+    const server = Session.spawn(
+      "node",
+      [
+        CLI_ENTRY, "local", "start", String(getPort()),
+        "--config-dir", path.join(ctx.stateDir, "local-relay"),
+        "--auto-approve",
+      ],
+      {
+        rows: 24,
+        cols: 200,
+        env: integEnv({ PTY_SESSION_DIR: ctx.stateDir }),
+      },
+    );
+    const sessionName = "declarative-psk";
+    try {
+      await server.waitForText("Token URL", 15000);
+      const tokenUrl = extractTokenUrl(server.screenshot());
+      expect(tokenUrl).toMatch(/\?psk=[A-Za-z0-9_-]{43}$/);
+      await server.waitForText("Primary control connection established.", 15000);
+
+      const session = spawnSync(
+        "pty",
+        ["run", "-d", "--name", sessionName, "--", "bash"],
+        {
+          encoding: "utf-8",
+          env: { ...process.env, PTY_SESSION_DIR: ctx.stateDir },
+          timeout: 15_000,
+        },
+      );
+      expect(session.status, session.stderr).toBe(0);
+      fs.writeFileSync(peersFile, `${tokenUrl}  local-psk\n`);
+
+      const result = runCli(["ls", "--config-dir", configDir, "--json"]);
+      expect(result.status, result.stderr).toBe(0);
+      const parsed = JSON.parse(result.stdout) as Array<{
+        label: string;
+        url: string;
+        sessions: Array<{ name: string; displayName?: string }>;
+        error: string | null;
+      }>;
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0].label).toBe("local-psk");
+      expect(parsed[0].url).toBe(tokenUrl);
+      expect(parsed[0].error).toBeNull();
+      expect(parsed[0].sessions.map((s) => s.displayName ?? s.name)).toContain(sessionName);
+    } finally {
+      spawnSync("pty", ["kill", sessionName], {
+        env: { ...process.env, PTY_SESSION_DIR: ctx.stateDir },
+        timeout: 15_000,
+      });
+      await server.close();
+    }
+  }, 60000);
 
   it("malformed lines are warned + skipped, valid peers still load", () => {
     fs.writeFileSync(

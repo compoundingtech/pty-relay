@@ -1903,7 +1903,13 @@ async function main(): Promise<void> {
   showStatus("Initializing crypto…");
   await sodium.ready;
   showStatus("Parsing token…");
-  token = parseToken();
+  try {
+    token = parseToken();
+  } catch (err) {
+    if (!(err instanceof Error) || err.message !== TOKEN_UPGRADE_MESSAGE) throw err;
+    showStatus(TOKEN_UPGRADE_MESSAGE);
+    return;
+  }
   if (!token) {
     showStatus("Invalid token URL. Get a new token URL: https://host/session#key.secret?psk=…");
     return;

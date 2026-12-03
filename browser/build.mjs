@@ -61,6 +61,9 @@ async function build() {
     platform: "browser",
     sourcemap: false,
     minify: false,
+    // Keep source labels rooted at the declared ../pty sibling, even when
+    // a worktree supplies that sibling through a symlink.
+    preserveSymlinks: true,
     external: EXTERNAL,
     logLevel: "info",
   });

@@ -1,5 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { Session } from "../../pty/src/testing/index.ts";
+import { extractTokenUrl } from "./helpers/index.ts";
 import * as path from "node:path";
 import * as fs from "node:fs";
 
@@ -30,15 +31,6 @@ let ptySession: Session;
 let stateDir: string;
 let baseToken: string;
 let tokenUrl: string;
-
-function extractTokenUrl(screen: { lines: string[]; text: string }): string {
-  const joined = screen.lines.join(" ");
-  const match = joined.match(
-    /(http:\/\/localhost:\d+#[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+)/
-  );
-  if (!match) throw new Error(`No token URL in daemon output:\n${screen.text}`);
-  return match[1];
-}
 
 function tokenWithSession(tokenUrl: string, session: string): string {
   const hashIdx = tokenUrl.indexOf("#");

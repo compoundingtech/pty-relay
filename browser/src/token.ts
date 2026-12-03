@@ -21,6 +21,19 @@ const base64urlDecode = (input: string): Uint8Array => {
 export const parseTokenFragment = (fragment: string): TokenCredentials | null => {
   const queryStart = fragment.indexOf("?");
   const credentials = queryStart === -1 ? fragment : fragment.slice(0, queryStart);
+  const parts = credentials.split(".");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const [keyB64, secretB64] = parts;
+  let publicKey: Uint8Array;
+  let secret: Uint8Array;
+  try {
+    publicKey = base64urlDecode(keyB64);
+    secret = base64urlDecode(secretB64);
+  } catch {
+    return null;
+  }
+  if (publicKey.length !== 32 || secret.length !== 32) return null;
+
   const params = new URLSearchParams(queryStart === -1 ? "" : fragment.slice(queryStart + 1));
   const pskValues = params.getAll("psk");
   if (pskValues.length !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(pskValues[0])) {
@@ -29,21 +42,11 @@ export const parseTokenFragment = (fragment: string): TokenCredentials | null =>
   const preSharedKey = base64urlDecode(pskValues[0]);
   if (preSharedKey.length !== 32) throw new Error(TOKEN_UPGRADE_MESSAGE);
 
-  const parts = credentials.split(".");
-  if (parts.length < 2 || parts.length > 3) return null;
-  const [keyB64, secretB64] = parts;
-  try {
-    const publicKey = base64urlDecode(keyB64);
-    const secret = base64urlDecode(secretB64);
-    if (publicKey.length !== 32 || secret.length !== 32) return null;
-    return {
-      publicKey,
-      publicKeyB64: keyB64,
-      secret,
-      preSharedKey,
-      clientToken: parts.length === 3 ? parts[2] : null,
-    };
-  } catch {
-    return null;
-  }
+  return {
+    publicKey,
+    publicKeyB64: keyB64,
+    secret,
+    preSharedKey,
+    clientToken: parts.length === 3 ? parts[2] : null,
+  };
 };

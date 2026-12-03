@@ -60,6 +60,19 @@ describe("parsePeersFile — line grammar", () => {
     });
   });
 
+  it.each(["http", "https"])("accepts %s token URLs carrying a PSK", (scheme) => {
+    const pk = "A".repeat(43);
+    const sec = "B".repeat(43);
+    const psk = "C".repeat(41) + "_-";
+    for (const token of ["", ".enrollment-token"]) {
+      const url = `${scheme}://relay.example.com/session#${pk}.${sec}${token}?psk=${psk}`;
+      expect(parsePeersFile(`${url}  psk-relay\n`, "/test/peers")).toEqual([
+        { label: "psk-relay", url },
+      ]);
+    }
+    expect(stderrBuf).toBe("");
+  });
+
   it("accepts an explicit label after whitespace", () => {
     const hosts = parsePeersFile(
       "ssh://me@web1.example.com:2222    prod-web-1\n",
@@ -166,6 +179,14 @@ describe("parsePeersFile — invalid lines warn + skip, never crash", () => {
     );
     expect(hosts.map((h) => h.label)).toEqual(["web1"]);
     expect(stderrBuf).toContain("/test/peers:1");
+  });
+
+  it.each([0, 42, 44])("rejects a token URL with a %i-character PSK", (length) => {
+    const url = `https://relay.example.com#${"A".repeat(43)}.${"B".repeat(43)}?psk=${"C".repeat(length)}`;
+    const hosts = parsePeersFile(`${url}\nssh://web1\n`, "/test/peers");
+    expect(hosts).toEqual([{ label: "web1", sshUrl: "ssh://web1" }]);
+    expect(stderrBuf).toContain("/test/peers:1");
+    expect(stderrBuf).toContain("malformed shape");
   });
 
   it("a totally empty file is harmless", () => {

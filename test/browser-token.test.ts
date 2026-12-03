@@ -40,9 +40,22 @@ describe("browser token fragment", () => {
     expect(() => parseTokenFragment(url.hash.slice(1))).toThrow(TOKEN_UPGRADE_MESSAGE);
   });
 
-  it("still validates the public key and pairing secret", () => {
-    expect(parseTokenFragment(`bad.${secret}?psk=${psk}`)).toBeNull();
-    expect(parseTokenFragment(`${key}.bad?psk=${psk}`)).toBeNull();
-    expect(parseTokenFragment(`${key}.${secret}.client.extra?psk=${psk}`)).toBeNull();
+  it.each([
+    "",
+    key,
+    ".",
+    `.${secret}`,
+    `${key}.`,
+    `bad.${secret}`,
+    `${key}.bad`,
+    `${"!".repeat(43)}.${secret}`,
+    `${key}.${"!".repeat(43)}`,
+    `${Buffer.alloc(31).toString("base64url")}.${secret}`,
+    `${key}.${Buffer.alloc(33).toString("base64url")}`,
+    `${key}.${secret}.client.extra`,
+  ])("returns null for invalid credentials %s before validating the PSK", (credentials) => {
+    expect(parseTokenFragment(credentials)).toBeNull();
+    expect(parseTokenFragment(`${credentials}?psk=invalid`)).toBeNull();
+    expect(parseTokenFragment(`${credentials}?psk=${psk}`)).toBeNull();
   });
 });
