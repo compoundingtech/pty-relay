@@ -233,3 +233,91 @@ describe("PSK_LEN constant", () => {
     expect(PSK_LEN).toBe(32);
   });
 });
+
+describe("Noise NKpsk2 — spec § 9.2 MixKey(e) compliance", () => {
+  function hmacBlake2b(key: Uint8Array, data: Uint8Array): Uint8Array {
+    const block = 128;
+    const k = new Uint8Array(block);
+    k.set(key.length > block ? sodium.crypto_generichash(64, key, null) : key);
+    const ipad = new Uint8Array(block);
+    const opad = new Uint8Array(block);
+    for (let i = 0; i < block; i++) {
+      ipad[i] = k[i] ^ 0x36;
+      opad[i] = k[i] ^ 0x5c;
+    }
+    const inner = new Uint8Array(block + data.length);
+    inner.set(ipad);
+    inner.set(data, block);
+    const ih = sodium.crypto_generichash(64, inner, null);
+    const outer = new Uint8Array(block + 64);
+    outer.set(opad);
+    outer.set(ih, block);
+    return sodium.crypto_generichash(64, outer, null);
+  }
+
+  function hkdf2(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array] {
+    const temp = hmacBlake2b(ck, ikm);
+    const o1 = hmacBlake2b(temp, new Uint8Array([0x01]));
+    const d2 = new Uint8Array(o1.length + 1);
+    d2.set(o1);
+    d2[o1.length] = 0x02;
+    const o2 = hmacBlake2b(temp, d2);
+    return [o1, o2];
+  }
+
+  function hashConcat(a: Uint8Array, b: Uint8Array): Uint8Array {
+    const buf = new Uint8Array(a.length + b.length);
+    buf.set(a);
+    buf.set(b, a.length);
+    return sodium.crypto_generichash(64, buf, null);
+  }
+
+  it("mixes ephemeral public keys into the chaining key on e tokens for PSK patterns", () => {
+    const daemon = generateKeypair();
+    const psk = randomPsk();
+    const i = new Handshake({
+      pattern: NKpsk2,
+      initiator: true,
+      remoteStaticPublicKey: daemon.publicKey,
+      preSharedKey: psk,
+    });
+    const r = new Handshake({
+      pattern: NKpsk2,
+      initiator: false,
+      staticKeys: { publicKey: daemon.publicKey, privateKey: daemon.secretKey },
+      preSharedKey: psk,
+    });
+
+    const payload1 = new TextEncoder().encode("msg1");
+    const msg1 = i.writeMessage(payload1);
+    const iePub = msg1.subarray(0, 32);
+    const ct1 = msg1.subarray(32);
+
+    // Independently derive expected msg1 ciphertext per Noise spec § 9.2:
+    // InitializeSymmetric("Noise_NKpsk2_25519_ChaChaPoly_BLAKE2b")
+    const nameBytes = new TextEncoder().encode(NKpsk2.name);
+    let h = new Uint8Array(64);
+    h.set(nameBytes);
+    let ck = new Uint8Array(h);
+    // pre-message <- s: MixHash(rs)
+    h = hashConcat(h, daemon.publicKey);
+    // -> e, es: MixHash(e), MixKey(e) [PSK modifier], MixKey(DH(e, rs)), EncryptAndHash(payload1)
+    h = hashConcat(h, iePub);
+    [ck] = hkdf2(ck, iePub);
+    const es = sodium.crypto_scalarmult(daemon.secretKey, iePub);
+    let tempK: Uint8Array;
+    [ck, tempK] = hkdf2(ck, es);
+    const key = tempK.subarray(0, 32);
+    const nonce = new Uint8Array(12);
+    const expectedCt1 = sodium.crypto_aead_chacha20poly1305_ietf_encrypt(
+      payload1, h, null, nonce, key,
+    );
+    expect(Array.from(ct1)).toEqual(Array.from(expectedCt1));
+
+    // Confirm responder decodes msg1 and completes msg2 with matching § 9.2 derivation
+    expect(Array.from(r.readMessage(msg1))).toEqual(Array.from(payload1));
+    const payload2 = new TextEncoder().encode("msg2");
+    const msg2 = r.writeMessage(payload2);
+    expect(Array.from(i.readMessage(msg2))).toEqual(Array.from(payload2));
+  });
+});
