@@ -165,6 +165,15 @@ pty-relay client connect <label>
   resulting client key can only reach that one daemon — the relay
   enforces the pin.
 
+Enrollment tunnels accept only `hello` and `mint_request` application
+messages. Session operations, channel opens, and terminal data close the
+connection; use the enrolled client key for terminal access afterward.
+The join client still sends legacy unframed JSON whereas the daemon expects
+channel frames. This mismatch previously caused a silent hang: the daemon
+interpreted the JSON prefix as an unknown channel and dropped it. The
+enrollment authorization guard now closes that tunnel immediately; it does
+not repair the framing mismatch.
+
 ### Rotating, revoking, deleting
 
 - `pty-relay server rotate --role <daemon|client>` — two-step Ed25519

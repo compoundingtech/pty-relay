@@ -1,11 +1,55 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import sodium from "libsodium-wrappers-sumo";
-import { handleMintRequest } from "../src/commands/server/start.ts";
+import { handleMintRequest, dispatchPublicClientPlaintext } from "../src/commands/server/start.ts";
+import { encodeFrame, FRAME_TYPE } from "../src/relay/channel-framing.ts";
 import { preauthSigningPayload } from "../src/crypto/canonical-json.ts";
 import { verifySignature } from "../src/crypto/signing.ts";
 
 beforeAll(async () => {
   await sodium.ready;
+});
+
+describe("enrollment transport authorization", () => {
+  const app = (type: string, channel = 0): Uint8Array =>
+    encodeFrame(channel, FRAME_TYPE.DATA, new TextEncoder().encode(JSON.stringify({ type })));
+
+  it.each(["list", "attach", "spawn", "peek", "send", "tag", "events_subscribe", "channel_open", "keepalive"])(
+    "closes enrollment peers sending %s before session/channel dispatch",
+    (type) => {
+      const dispatch = vi.fn();
+      const close = vi.fn();
+      dispatchPublicClientPlaintext(app(type), "preauth", dispatch, close);
+      expect(close).toHaveBeenCalledOnce();
+      expect(dispatch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["hello", "mint_request"])("permits enrollment %s", (type) => {
+    const dispatch = vi.fn();
+    const close = vi.fn();
+    dispatchPublicClientPlaintext(app(type), "preauth", dispatch, close);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("closes enrollment peers sending terminal-channel bytes or malformed frames", () => {
+    for (const bytes of [app("hello", 1), new Uint8Array([0]), new TextEncoder().encode('{"type":"mint_request"}')]) {
+      const dispatch = vi.fn();
+      const close = vi.fn();
+      dispatchPublicClientPlaintext(bytes, "preauth", dispatch, close);
+      expect(close).toHaveBeenCalledOnce();
+      expect(dispatch).not.toHaveBeenCalled();
+    }
+  });
+
+  it("leaves registered-client session and channel dispatch unchanged", () => {
+    const dispatch = vi.fn();
+    const close = vi.fn();
+    dispatchPublicClientPlaintext(app("attach"), undefined, dispatch, close);
+    dispatchPublicClientPlaintext(app("channel_open"), undefined, dispatch, close);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(close).not.toHaveBeenCalled();
+  });
 });
 
 describe("handleMintRequest (minter side of the preauth-claim flow)", () => {
