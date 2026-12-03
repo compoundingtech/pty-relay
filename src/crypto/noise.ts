@@ -355,6 +355,7 @@ export class Handshake {
    *  Zeroized after the token is consumed during writeMessage /
    *  readMessage. `null` when the pattern has no `psk` token. */
   private psk: Uint8Array | null = null;
+  private readonly isPskPattern: boolean;
   private ss: SymmetricState;
   private e: { publicKey: Uint8Array; privateKey: Uint8Array } | null = null;
   private re: Uint8Array | null = null;
@@ -374,6 +375,7 @@ export class Handshake {
     const patternUsesPsk = this.pattern.messages.some((tokens) =>
       tokens.includes("psk"),
     );
+    this.isPskPattern = patternUsesPsk;
     if (patternUsesPsk) {
       if (!opts.preSharedKey) {
         throw new Error(
@@ -463,6 +465,9 @@ export class Handshake {
         const kp = sodium.crypto_box_keypair();
         this.e = { publicKey: kp.publicKey, privateKey: kp.privateKey };
         this.ss.mixHash(this.e.publicKey);
+        if (this.isPskPattern) {
+          this.ss.mixKey(new Uint8Array(this.e.publicKey));
+        }
         parts.push(new Uint8Array(this.e.publicKey));
       } else if (token === "psk") {
         this.mixPsk();
@@ -496,6 +501,9 @@ export class Handshake {
         this.re = new Uint8Array(message.subarray(offset, offset + DH_LEN));
         offset += DH_LEN;
         this.ss.mixHash(this.re);
+        if (this.isPskPattern) {
+          this.ss.mixKey(new Uint8Array(this.re));
+        }
       } else if (token === "psk") {
         this.mixPsk();
       } else {
