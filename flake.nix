@@ -55,7 +55,7 @@
           # TODO(rust): cargo's lockfile is content-addressed; this vendoring
           # hash disappears with the npm dependency tree.
           # Regenerate with: nix run nixpkgs#prefetch-npm-deps -- package-lock.json
-          npmDepsHash = pkgs.lib.fakeHash;
+          npmDepsHash = "sha256-rIG/McnPZ4ceC0Q3fZA0jw5KN+9jF9vReV5yYjRhg5M=";
 
           # pty-relay ships as raw TypeScript executed by Node with native
           # type stripping — no compile step. Only the browser bundle has one,
